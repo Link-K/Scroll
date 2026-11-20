@@ -117,11 +117,7 @@ impl MarkdownPlugin for MermaidPlugin {
             return fallback_block(node.as_text(), cx).into_any_element();
         };
         let Some(rendered) = render_mermaid(diagram, window, cx) else {
-            return fallback_block(
-                &format!("Mermaid could not render this diagram.\n\n{diagram}"),
-                cx,
-            )
-            .into_any_element();
+            return fallback_block(&format!("Mermaid\n\n{diagram}"), cx).into_any_element();
         };
         let max_width = 680.0;
         let scale = (max_width / rendered.width).min(1.0);

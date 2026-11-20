@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 const IGNORED: &[&str] = &[
@@ -43,6 +44,25 @@ impl Workspace {
 
     pub fn markdown_files(&self) -> impl Iterator<Item = &FileEntry> {
         self.entries.iter().filter(|entry| !entry.is_dir)
+    }
+
+    pub fn visible_entries<'a>(
+        &'a self,
+        collapsed: &'a HashSet<PathBuf>,
+    ) -> impl Iterator<Item = &'a FileEntry> + 'a {
+        let mut hidden_depth = None;
+        self.entries.iter().filter(move |entry| {
+            if let Some(depth) = hidden_depth {
+                if entry.depth > depth {
+                    return false;
+                }
+                hidden_depth = None;
+            }
+            if entry.is_dir && collapsed.contains(&entry.path) {
+                hidden_depth = Some(entry.depth);
+            }
+            true
+        })
     }
 
     pub fn create_note(&self) -> anyhow::Result<PathBuf> {
@@ -147,5 +167,37 @@ mod tests {
             .map(|entry| entry.name.as_str())
             .collect();
         assert_eq!(files, vec!["b.md"]);
+    }
+
+    #[test]
+    fn hides_descendants_of_collapsed_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("notes")).unwrap();
+        std::fs::create_dir(dir.path().join("notes").join("deep")).unwrap();
+        std::fs::write(dir.path().join("root.md"), "# Root").unwrap();
+        std::fs::write(dir.path().join("notes").join("one.md"), "# One").unwrap();
+        std::fs::write(
+            dir.path().join("notes").join("deep").join("two.md"),
+            "# Two",
+        )
+        .unwrap();
+        let workspace = Workspace::open(dir.path()).unwrap();
+
+        let collapsed = HashSet::new();
+        let visible: Vec<_> = workspace
+            .visible_entries(&collapsed)
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(
+            visible,
+            vec!["notes", "deep", "two.md", "one.md", "root.md"]
+        );
+
+        let collapsed = HashSet::from([dir.path().join("notes")]);
+        let visible: Vec<_> = workspace
+            .visible_entries(&collapsed)
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(visible, vec!["notes", "root.md"]);
     }
 }

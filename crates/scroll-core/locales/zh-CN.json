@@ -11,7 +11,7 @@
     "app.toggle_outline": "大纲",
     "app.save": "保存",
     "app.export_html": "导出 HTML",
-    "app.export_pdf": "打印 / PDF",
+    "app.export_pdf": "导出 PDF",
     "app.welcome": "把想法写下来。",
     "app.welcome_hint": "打开一个文件夹，开始你的本地 Markdown 写作空间。",
     "app.recent": "最近工作区",
@@ -46,6 +46,7 @@
     "app.conflict_hint": "保留当前编辑内容还是重新加载？",
     "app.keep_local": "保留本地",
     "app.reload": "重新加载",
+    "app.external_reload": "检测到外部更改，已重新加载",
     "app.exported": "已导出",
     "app.error": "操作失败",
     "app.open_file": "打开",
@@ -59,6 +60,18 @@
     "app.settings_theme_light": "浅色",
     "app.settings_theme_dark": "深色",
     "app.settings_language_zh": "简体中文",
-    "app.settings_language_en": "English"
+    "app.settings_language_en": "English",
+    "app.read_only": "此文档为只读。",
+    "app.pdf_exported": "PDF 已导出",
+    "app.pdf_fallback": "未找到兼容浏览器，已打开打印预览。",
+    "app.browser_missing": "未找到 Edge、Chrome、Chromium 或 Brave。",
+    "app.quick_open_placeholder": "快速打开…",
+    "app.command_placeholder": "运行命令…",
+    "app.search_hint": "输入至少一个字符以搜索 Markdown 文件。",
+    "app.search_skipped_large": "大于 4 MiB 的文件会被跳过。",
+    "app.close_confirm": "关闭前保存更改？",
+    "app.close_confirm_hint": "部分文档尚有未保存的更改。",
+    "app.save_all": "全部保存",
+    "app.discard": "放弃"
   }
 }

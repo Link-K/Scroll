@@ -1,7 +1,10 @@
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use pulldown_cmark::{CodeBlockKind, CowStr, Event, Options, Parser, Tag, TagEnd, html};
+use url::Url;
 
 const STYLE: &str = r#"
 :root {
@@ -82,12 +85,59 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 2.5em 0; }
   border-radius: 8px;
 }
 @media print {
+  @page { size: A4; margin: 18mm 16mm; }
   html, body { background: #fff; }
   main { max-width: none; padding: 0; }
-  pre, table, .math-block, .mermaid, img { break-inside: avoid; }
+  pre, table, .math-block, .mermaid, img, blockquote { break-inside: avoid; }
+  p, li { orphans: 3; widows: 3; }
   h1, h2, h3 { break-after: avoid; }
 }
 "#;
+
+const PDF_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone)]
+pub struct PdfBrowser {
+    pub program: PathBuf,
+}
+
+impl PdfBrowser {
+    pub fn command(&self, html: &Path, pdf: &Path, profile: &Path) -> Command {
+        let mut command = Command::new(&self.program);
+        command
+            .arg("--headless=new")
+            .arg("--disable-gpu")
+            .arg("--disable-extensions")
+            .arg("--disable-crash-reporter")
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .arg("--allow-file-access-from-files")
+            .arg("--no-pdf-header-footer")
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .arg(format!("--print-to-pdf={}", pdf.display()))
+            .arg(file_url(html))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PdfExportError {
+    #[error("no compatible Chromium browser was found")]
+    BrowserNotFound,
+    #[error("PDF browser exited with status {0}")]
+    BrowserFailed(String),
+    #[error("PDF export timed out after 30 seconds")]
+    Timeout,
+    #[error("browser output is not a PDF")]
+    InvalidOutput,
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error("{0}")]
+    Other(String),
+}
 
 pub fn markdown_options() -> Options {
     let mut options = Options::empty();
@@ -198,6 +248,162 @@ pub fn default_export_path(document: &Path) -> PathBuf {
         .join(format!("{stem}.html"))
 }
 
+pub fn default_pdf_path(document: &Path) -> PathBuf {
+    let stem = document
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("document");
+    document
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!("{stem}.pdf"))
+}
+
+pub fn find_pdf_browser() -> Option<PdfBrowser> {
+    if let Some(program) = std::env::var_os("SCROLL_PDF_BROWSER") {
+        let program = PathBuf::from(program);
+        if program.is_file() {
+            return Some(PdfBrowser { program });
+        }
+    }
+
+    let mut candidates = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        for variable in ["PROGRAMFILES(X86)", "PROGRAMFILES", "LOCALAPPDATA"] {
+            let Some(base) = std::env::var_os(variable) else {
+                continue;
+            };
+            let base = PathBuf::from(base);
+            candidates.extend([
+                base.join("Microsoft/Edge/Application/msedge.exe"),
+                base.join("Google/Chrome/Application/chrome.exe"),
+                base.join("Chromium/Application/chrome.exe"),
+                base.join("BraveSoftware/Brave-Browser/Application/brave.exe"),
+            ]);
+        }
+        if let Some(base) = std::env::var_os("PROGRAMFILES") {
+            let base = PathBuf::from(base);
+            candidates.push(base.join("BraveSoftware/Brave-Browser/Application/brave.exe"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        candidates.extend([
+            PathBuf::from("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+            PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            PathBuf::from("/Applications/Chromium.app/Contents/MacOS/Chromium"),
+            PathBuf::from("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
+        ]);
+    }
+    for command in [
+        "msedge",
+        "google-chrome",
+        "google-chrome-stable",
+        "chromium",
+        "chromium-browser",
+        "brave-browser",
+        "brave",
+    ] {
+        if let Some(program) = find_in_path(command) {
+            candidates.push(program);
+        }
+    }
+    find_browser_in(candidates)
+}
+
+pub fn find_browser_in(paths: impl IntoIterator<Item = PathBuf>) -> Option<PdfBrowser> {
+    paths
+        .into_iter()
+        .find(|path| path.is_file())
+        .map(|program| PdfBrowser { program })
+}
+
+pub fn export_pdf(
+    destination: &Path,
+    source: &str,
+    title: &str,
+    workspace_root: Option<&Path>,
+) -> Result<(), PdfExportError> {
+    export_pdf_with_browser(
+        find_pdf_browser(),
+        destination,
+        source,
+        title,
+        workspace_root,
+    )
+}
+
+pub fn export_pdf_with_browser(
+    browser: Option<PdfBrowser>,
+    destination: &Path,
+    source: &str,
+    title: &str,
+    workspace_root: Option<&Path>,
+) -> Result<(), PdfExportError> {
+    let browser = browser.ok_or(PdfExportError::BrowserNotFound)?;
+    if let Some(parent) = destination.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let destination = std::path::absolute(destination)?;
+    let temporary = tempfile::tempdir()?;
+    let html = temporary.path().join("document.html");
+    let profile = temporary.path().join("profile");
+    std::fs::create_dir_all(&profile)?;
+    export_html(&html, source, title, workspace_root)
+        .map_err(|error| PdfExportError::Other(error.to_string()))?;
+
+    let mut child = browser.command(&html, &destination, &profile).spawn()?;
+    let deadline = Instant::now() + PDF_TIMEOUT;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(PdfExportError::Timeout);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    if !status.success() {
+        return Err(PdfExportError::BrowserFailed(status.to_string()));
+    }
+
+    let bytes = std::fs::read(&destination)?;
+    if !bytes.starts_with(b"%PDF-") {
+        return Err(PdfExportError::InvalidOutput);
+    }
+    Ok(())
+}
+
+fn file_url(path: &Path) -> String {
+    Url::from_file_path(path)
+        .map(|url| url.to_string())
+        .unwrap_or_else(|_| path.to_string_lossy().into_owned())
+}
+
+fn find_in_path(command: &str) -> Option<PathBuf> {
+    let extensions: &[&str] = if cfg!(windows) {
+        &["exe", "cmd", "bat"]
+    } else {
+        &[""]
+    };
+    for directory in std::env::split_paths(&std::env::var_os("PATH")?) {
+        for extension in extensions {
+            let candidate = if extension.is_empty() {
+                directory.join(command)
+            } else {
+                directory.join(format!("{command}.{extension}"))
+            };
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 fn formula_html(latex: &str, block: bool) -> String {
     match ratex_gpui::render::render_latex_to_svg(latex, if block { 22.0 } else { 18.0 }) {
         Some(svg) if block => format!("<div class=\"math-block\">{svg}</div>"),
@@ -206,10 +412,7 @@ fn formula_html(latex: &str, block: bool) -> String {
             "<div class=\"export-error\">Formula: {}</div>",
             escape_html(latex)
         ),
-        None => format!(
-            "<code class=\"export-error\">{}</code>",
-            escape_html(latex)
-        ),
+        None => format!("<code class=\"export-error\">{}</code>", escape_html(latex)),
     }
 }
 
@@ -263,5 +466,64 @@ mod tests {
         let html = render_html("```mermaid\nflowchart LR\nA-->B\n```\n", "Diagram");
         assert!(html.contains("class=\"mermaid\""));
         assert!(html.contains("<svg"));
+    }
+
+    #[test]
+    fn renders_a4_print_rules() {
+        let html = render_html("# Title", "Print");
+        assert!(html.contains("@page { size: A4"));
+        assert!(html.contains("break-inside: avoid"));
+    }
+
+    #[test]
+    fn browser_command_contains_pdf_print_flags() {
+        let browser = PdfBrowser {
+            program: PathBuf::from("chrome.exe"),
+        };
+        let command = browser.command(
+            Path::new("C:/tmp/document.html"),
+            Path::new("C:/tmp/document.pdf"),
+            Path::new("C:/tmp/profile"),
+        );
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.iter().any(|arg| arg == "--headless=new"));
+        assert!(args.iter().any(|arg| arg.starts_with("--print-to-pdf=")));
+        assert!(args.iter().any(|arg| arg.starts_with("--user-data-dir=")));
+        assert!(args.iter().any(|arg| arg.starts_with("file:///")));
+    }
+
+    #[test]
+    fn missing_browser_reports_browser_not_found() {
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("document.pdf");
+        let error =
+            export_pdf_with_browser(None, &destination, "# Title", "Title", None).unwrap_err();
+        assert!(matches!(error, PdfExportError::BrowserNotFound));
+        assert!(!destination.exists());
+    }
+
+    #[test]
+    fn exports_with_an_available_browser_or_reports_absence() {
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("document.pdf");
+        let browser = find_pdf_browser();
+        let has_browser = browser.is_some();
+        let result = export_pdf_with_browser(
+            browser,
+            &destination,
+            "# PDF test\n\nHello from Scroll.\n",
+            "PDF test",
+            None,
+        );
+        if has_browser {
+            result.unwrap();
+            let bytes = std::fs::read(destination).unwrap();
+            assert!(bytes.starts_with(b"%PDF-"));
+        } else {
+            assert!(matches!(result, Err(PdfExportError::BrowserNotFound)));
+        }
     }
 }

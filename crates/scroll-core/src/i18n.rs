@@ -70,4 +70,18 @@ mod tests {
         assert_eq!(tr(Locale::ZhCn, "app.open_folder"), "打开文件夹");
         assert_eq!(tr(Locale::EnUs, "app.open_folder"), "Open folder");
     }
+
+    #[test]
+    fn locale_key_sets_match() {
+        let zh: std::collections::HashSet<_> = Locale::ZhCn.table().keys().collect();
+        let en: std::collections::HashSet<_> = Locale::EnUs.table().keys().collect();
+        let mut missing_in_zh: Vec<_> = en.difference(&zh).map(|key| key.as_str()).collect();
+        let mut missing_in_en: Vec<_> = zh.difference(&en).map(|key| key.as_str()).collect();
+        missing_in_zh.sort_unstable();
+        missing_in_en.sort_unstable();
+        assert!(
+            missing_in_zh.is_empty() && missing_in_en.is_empty(),
+            "missing in zh: {missing_in_zh:?}; missing in en: {missing_in_en:?}"
+        );
+    }
 }

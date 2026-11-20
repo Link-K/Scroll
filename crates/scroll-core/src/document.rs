@@ -35,6 +35,7 @@ pub struct MarkdownDocument {
     pub saved_source: String,
     pub blocks: Vec<MarkdownBlock>,
     pub modified: Option<SystemTime>,
+    pub file_len: u64,
     pub untitled: bool,
 }
 
@@ -47,7 +48,7 @@ impl MarkdownDocument {
 
     pub fn from_source(path: impl Into<PathBuf>, source: String, untitled: bool) -> Self {
         let path = path.into();
-        let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let (modified, file_len) = disk_fingerprint(&path);
         let blocks = parse_blocks(&source);
         Self {
             path,
@@ -55,6 +56,7 @@ impl MarkdownDocument {
             source,
             blocks,
             modified,
+            file_len,
             untitled,
         }
     }
@@ -87,7 +89,9 @@ impl MarkdownDocument {
     pub fn save(&mut self) -> anyhow::Result<()> {
         atomic_write(&self.path, self.source.as_bytes())?;
         self.saved_source = self.source.clone();
-        self.modified = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+        let (modified, file_len) = disk_fingerprint(&self.path);
+        self.modified = modified;
+        self.file_len = file_len;
         self.untitled = false;
         Ok(())
     }
@@ -117,6 +121,21 @@ impl MarkdownDocument {
         ((count_words(&self.source) as f32 + 220.0) / 240.0).ceil() as usize
     }
 
+    /// Returns the top-level block containing a 1-based source line.
+    pub fn block_index_for_line(&self, line: usize) -> Option<usize> {
+        if line == 0 {
+            return None;
+        }
+        let mut offset = 0usize;
+        for _ in 1..line {
+            let newline = self.source.get(offset..)?.find('\n')?;
+            offset += newline + 1;
+        }
+        self.blocks
+            .iter()
+            .position(|block| block.range.contains(&offset))
+    }
+
     pub fn has_external_change(&self) -> bool {
         if self.untitled {
             return false;
@@ -124,7 +143,14 @@ impl MarkdownDocument {
         let Ok(metadata) = std::fs::metadata(&self.path) else {
             return true;
         };
-        metadata.modified().ok() != self.modified
+        metadata.modified().ok() != self.modified || metadata.len() != self.file_len
+    }
+}
+
+fn disk_fingerprint(path: &Path) -> (Option<SystemTime>, u64) {
+    match std::fs::metadata(path) {
+        Ok(metadata) => (metadata.modified().ok(), metadata.len()),
+        Err(_) => (None, 0),
     }
 }
 
@@ -152,10 +178,10 @@ pub fn parse_blocks(source: &str) -> Vec<MarkdownBlock> {
             }
             Event::End(_) => {
                 depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    if let Some((kind, start)) = current.take() {
-                        push_block(&mut blocks, source, kind, start..range.end);
-                    }
+                if depth == 0
+                    && let Some((kind, start)) = current.take()
+                {
+                    push_block(&mut blocks, source, kind, start..range.end);
                 }
             }
             Event::Rule if depth == 0 => {
@@ -172,12 +198,7 @@ pub fn parse_blocks(source: &str) -> Vec<MarkdownBlock> {
     }
 
     if blocks.is_empty() && !source.trim().is_empty() {
-        push_block(
-            &mut blocks,
-            source,
-            BlockKind::Paragraph,
-            0..source.len(),
-        );
+        push_block(&mut blocks, source, BlockKind::Paragraph, 0..source.len());
     }
 
     for (index, block) in blocks.iter_mut().enumerate() {
@@ -300,7 +321,8 @@ mod tests {
 
     #[test]
     fn parses_top_level_blocks_with_ranges() {
-        let source = "# Title\n\nParagraph **bold**.\n\n- one\n- two\n\n```rust\nfn main() {}\n```\n";
+        let source =
+            "# Title\n\nParagraph **bold**.\n\n- one\n- two\n\n```rust\nfn main() {}\n```\n";
         let blocks = parse_blocks(source);
         assert_eq!(blocks.len(), 4);
         assert_eq!(blocks[0].kind, BlockKind::Heading(1));
@@ -321,8 +343,7 @@ mod tests {
     #[test]
     fn replacing_a_block_preserves_other_source() {
         let source = "# A\n\nold\n\n# C\n";
-        let mut document =
-            MarkdownDocument::from_source("test.md", source.to_string(), true);
+        let mut document = MarkdownDocument::from_source("test.md", source.to_string(), true);
         let paragraph = document
             .blocks
             .iter()
@@ -336,5 +357,45 @@ mod tests {
     #[test]
     fn counts_chinese_and_latin_words() {
         assert_eq!(count_words("你好 world, hello"), 4);
+    }
+
+    #[test]
+    fn maps_source_lines_to_top_level_blocks() {
+        let source = "# Title\n\nFirst paragraph.\n\n- one\n- two\n\n```rust\nfn main() {}\n```\n";
+        let document = MarkdownDocument::from_source("test.md", source.to_string(), true);
+        assert_eq!(document.block_index_for_line(1), Some(0));
+        assert_eq!(document.block_index_for_line(3), Some(1));
+        assert_eq!(document.block_index_for_line(5), Some(2));
+        assert_eq!(document.block_index_for_line(9), Some(3));
+        assert_eq!(document.block_index_for_line(0), None);
+        assert_eq!(document.block_index_for_line(99), None);
+    }
+
+    #[test]
+    fn saves_repeated_edits_and_updates_disk_fingerprint() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("note.md");
+        std::fs::write(&path, "# Note\n").unwrap();
+        let mut document = MarkdownDocument::open(&path).unwrap();
+
+        document.source = "# Note\n\nFirst edit.\n".to_string();
+        document.save().unwrap();
+        assert!(!document.dirty());
+        assert!(!document.has_external_change());
+
+        document.source = "# Note\n\nSecond edit is longer.\n".to_string();
+        document.save().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), document.source);
+        assert!(!document.has_external_change());
+    }
+
+    #[test]
+    fn detects_external_length_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("note.md");
+        std::fs::write(&path, "# Note\n").unwrap();
+        let document = MarkdownDocument::open(&path).unwrap();
+        std::fs::write(&path, "# Note\n\nChanged externally.\n").unwrap();
+        assert!(document.has_external_change());
     }
 }
