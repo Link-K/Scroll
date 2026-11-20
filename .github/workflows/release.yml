@@ -1,0 +1,130 @@
+name: Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust 1.96.0
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.96.0
+          components: rustfmt, clippy
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+
+      - name: Validate release version
+        shell: pwsh
+        run: |
+          $version = [regex]::Match(
+            (Get-Content Cargo.toml -Raw),
+            '(?m)^version\s*=\s*"([^"]+)"'
+          ).Groups[1].Value
+          "SCROLL_VERSION=$version" >> $env:GITHUB_ENV
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $expected = "v$version"
+            if ($env:GITHUB_REF_NAME -ne $expected) {
+              throw "Tag $env:GITHUB_REF_NAME does not match Cargo version $version (expected $expected)."
+            }
+          }
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Release build
+        run: cargo build --release --locked
+
+      - name: Install Inno Setup
+        run: choco install innosetup --yes --no-progress
+
+      - name: Package ZIP
+        shell: pwsh
+        run: pwsh -File scripts/package.ps1 -Version $env:SCROLL_VERSION
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $iscc = Get-ChildItem 'C:\Program Files (x86)' -Filter ISCC.exe -Recurse -ErrorAction Stop |
+            Select-Object -First 1 -ExpandProperty FullName
+          $source = (Resolve-Path "dist\Scroll-$env:SCROLL_VERSION-windows-x64").Path
+          & $iscc "/DMyVersion=$env:SCROLL_VERSION" "/DSourceDir=$source" "installer\Scroll.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Smoke test installer
+        shell: pwsh
+        run: |
+          $setup = (Resolve-Path "dist\installer\Scroll-$env:SCROLL_VERSION-windows-x64-setup.exe").Path
+          $installDir = Join-Path $env:RUNNER_TEMP 'ScrollSmoke'
+          $process = Start-Process -FilePath $setup -Wait -PassThru -ArgumentList @(
+            '/VERYSILENT',
+            '/SUPPRESSMSGBOXES',
+            '/NORESTART',
+            '/SP-',
+            "/DIR=$installDir"
+          )
+          if ($process.ExitCode -ne 0) {
+            throw "Installer exited with $($process.ExitCode)."
+          }
+
+          foreach ($path in @(
+            (Join-Path $installDir 'scroll.exe'),
+            (Join-Path $installDir 'unins000.exe'),
+            (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Scroll\Scroll.lnk'),
+            (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Scroll\Uninstall Scroll.lnk')
+          )) {
+            if (-not (Test-Path -LiteralPath $path)) {
+              throw "Installed file is missing: $path"
+            }
+          }
+
+          Start-Process -FilePath (Join-Path $installDir 'unins000.exe') -Wait -ArgumentList @(
+            '/VERYSILENT',
+            '/SUPPRESSMSGBOXES',
+            '/NORESTART'
+          )
+          Start-Sleep -Seconds 2
+          if (Test-Path -LiteralPath (Join-Path $installDir 'scroll.exe')) {
+            throw "Uninstall left scroll.exe behind."
+          }
+          if (Test-Path -LiteralPath $installDir) {
+            throw "Uninstall left the install directory behind."
+          }
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Scroll-${{ env.SCROLL_VERSION }}-windows-x64
+          path: |
+            dist/Scroll-*-windows-x64.zip
+            dist/installer/Scroll-*-windows-x64-setup.exe
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $zip = (Resolve-Path "dist\Scroll-$env:SCROLL_VERSION-windows-x64.zip").Path
+          $setup = (Resolve-Path "dist\installer\Scroll-$env:SCROLL_VERSION-windows-x64-setup.exe").Path
+          gh release create $tag $zip $setup --title "Scroll $env:SCROLL_VERSION" --generate-notes
