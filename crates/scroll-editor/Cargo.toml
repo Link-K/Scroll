@@ -1,0 +1,15 @@
+[package]
+name = "scroll-editor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gpui-kit.workspace = true
+image.workspace = true
+mermaid-rs-renderer.workspace = true
+ratex-gpui.workspace = true
+resvg.workspace = true
+usvg.workspace = true

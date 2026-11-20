@@ -1,0 +1,18 @@
+[package]
+name = "scroll-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+dirs.workspace = true
+mermaid-rs-renderer.workspace = true
+pulldown-cmark.workspace = true
+ratex-gpui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
