@@ -11,6 +11,9 @@ const IGNORED: &[&str] = &[
     ".scroll",
 ];
 
+const MAX_DEPTH: usize = 12;
+const MAX_ENTRIES: usize = 20_000;
+
 #[derive(Debug, Clone)]
 pub struct FileEntry {
     pub path: PathBuf,
@@ -23,6 +26,7 @@ pub struct FileEntry {
 pub struct Workspace {
     pub root: PathBuf,
     pub entries: Vec<FileEntry>,
+    pub truncated: bool,
 }
 
 impl Workspace {
@@ -31,14 +35,21 @@ impl Workspace {
         if !root.is_dir() {
             anyhow::bail!("workspace path is not a directory: {}", root.display());
         }
-        let mut entries = Vec::new();
-        scan_dir(&root, &root, 0, &mut entries)?;
-        Ok(Self { root, entries })
+        let (entries, truncated) = scan_entries(&root, MAX_ENTRIES);
+        Ok(Self {
+            root,
+            entries,
+            truncated,
+        })
     }
 
     pub fn refresh(&mut self) -> anyhow::Result<()> {
-        self.entries.clear();
-        scan_dir(&self.root, &self.root, 0, &mut self.entries)?;
+        if !self.root.is_dir() {
+            anyhow::bail!("workspace path is not a directory: {}", self.root.display());
+        }
+        let (entries, truncated) = scan_entries(&self.root, MAX_ENTRIES);
+        self.entries = entries;
+        self.truncated = truncated;
         Ok(())
     }
 
@@ -89,57 +100,87 @@ impl Workspace {
     }
 }
 
-fn scan_dir(
-    root: &Path,
-    directory: &Path,
-    depth: usize,
-    entries: &mut Vec<FileEntry>,
-) -> anyhow::Result<()> {
-    if depth > 12 {
-        return Ok(());
-    }
+fn scan_entries(root: &Path, limit: usize) -> (Vec<FileEntry>, bool) {
+    let mut scan = Scan {
+        entries: Vec::new(),
+        limit,
+        truncated: false,
+    };
+    scan.visit(root, 0);
+    (scan.entries, scan.truncated)
+}
 
-    let mut children: Vec<_> = std::fs::read_dir(directory)?
-        .filter_map(Result::ok)
-        .filter(|entry| {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            !name.starts_with('.') && !IGNORED.contains(&name.as_ref())
-        })
-        .collect();
+struct Scan {
+    entries: Vec<FileEntry>,
+    limit: usize,
+    truncated: bool,
+}
 
-    children.sort_by(|left, right| {
-        let left_dir = left.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
-        let right_dir = right.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
-        right_dir
-            .cmp(&left_dir)
-            .then_with(|| left.file_name().cmp(&right.file_name()))
-    });
+impl Scan {
+    fn visit(&mut self, directory: &Path, depth: usize) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        if self.entries.len() >= self.limit {
+            self.truncated = true;
+            return;
+        }
 
-    for child in children {
-        let path = child.path();
-        let file_type = child.file_type()?;
-        let name = child.file_name().to_string_lossy().to_string();
-        if file_type.is_dir() {
-            entries.push(FileEntry {
-                path: path.clone(),
-                name,
-                depth,
-                is_dir: true,
-            });
-            scan_dir(root, &path, depth + 1, entries)?;
-        } else if is_markdown(&path) {
-            entries.push(FileEntry {
-                path,
-                name,
-                depth,
-                is_dir: false,
-            });
+        let Ok(read_dir) = std::fs::read_dir(directory) else {
+            return;
+        };
+
+        let mut children: Vec<_> = read_dir
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                !name.starts_with('.') && !IGNORED.contains(&name.as_ref())
+            })
+            .filter_map(|entry| entry.file_type().ok().map(|kind| (entry, kind)))
+            .collect();
+
+        children.sort_by(|(left, left_type), (right, right_type)| {
+            right_type
+                .is_dir()
+                .cmp(&left_type.is_dir())
+                .then_with(|| left.file_name().cmp(&right.file_name()))
+        });
+
+        for (child, file_type) in children {
+            if self.entries.len() >= self.limit {
+                self.truncated = true;
+                return;
+            }
+
+            // Junctions and directory symlinks can point back at an ancestor
+            // (for example `%LOCALAPPDATA%\Application Data`), so never follow
+            // them. Cloud placeholders (OneDrive) are not name surrogates and
+            // still report a normal directory type here.
+            if file_type.is_symlink() {
+                continue;
+            }
+
+            let path = child.path();
+            let name = child.file_name().to_string_lossy().to_string();
+            if file_type.is_dir() {
+                self.entries.push(FileEntry {
+                    path: path.clone(),
+                    name,
+                    depth,
+                    is_dir: true,
+                });
+                self.visit(&path, depth + 1);
+            } else if file_type.is_file() && is_markdown(&path) {
+                self.entries.push(FileEntry {
+                    path,
+                    name,
+                    depth,
+                    is_dir: false,
+                });
+            }
         }
     }
-
-    let _ = root;
-    Ok(())
 }
 
 pub fn is_markdown(path: &Path) -> bool {
@@ -199,5 +240,68 @@ mod tests {
             .map(|entry| entry.name.as_str())
             .collect();
         assert_eq!(visible, vec!["notes", "root.md"]);
+    }
+
+    #[test]
+    fn caps_scanned_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.md", "b.md", "c.md", "d.md", "e.md"] {
+            std::fs::write(dir.path().join(name), "# Note").unwrap();
+        }
+
+        let (entries, truncated) = scan_entries(dir.path(), 3);
+        assert_eq!(entries.len(), 3);
+        assert!(truncated);
+
+        let (entries, truncated) = scan_entries(dir.path(), MAX_ENTRIES);
+        assert_eq!(entries.len(), 5);
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn skips_directory_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("workspace");
+        std::fs::create_dir_all(root.join("notes")).unwrap();
+        std::fs::write(root.join("notes").join("real.md"), "# Real").unwrap();
+
+        let link = root.join("loop");
+        assert!(
+            create_directory_link(&link, &root),
+            "could not create a directory link"
+        );
+
+        let (entries, _) = scan_entries(&root, MAX_ENTRIES);
+        assert!(
+            entries.iter().all(|entry| !entry.path.starts_with(&link)),
+            "scanner followed a directory link: {entries:?}"
+        );
+        let files: Vec<_> = entries
+            .iter()
+            .filter(|entry| !entry.is_dir)
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(files, vec!["real.md"]);
+    }
+
+    #[cfg(windows)]
+    fn create_directory_link(link: &Path, target: &Path) -> bool {
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    #[cfg(unix)]
+    fn create_directory_link(link: &Path, target: &Path) -> bool {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    fn create_directory_link(_link: &Path, _target: &Path) -> bool {
+        false
     }
 }

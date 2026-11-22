@@ -3,6 +3,35 @@
 All notable changes to Scroll are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+## 0.2.0 - 2026-11-22
+
+### Added
+
+- Typora-style single-canvas WYSIWYG editing with cross-block selection,
+  tables, task lists, images, math, Mermaid, and native IME/undo behavior.
+- Source mode on `Ctrl+/`, plus formula, diagram, and link editing popups.
+- Document-relative image resolution inside the live editor.
+- Pasting an image saves it under the workspace `assets` folder and inserts a
+  relative image reference at the caret.
+
+### Changed
+
+- The editor now keeps a per-tab live document and synchronizes canonical
+  Markdown back to autosave, close confirmation, export, and conflict handling.
+- Markdown files larger than 10 MiB are editable, with a performance warning
+  instead of a read-only mode.
+
+### Fixed
+
+- Opening a large folder no longer blocks the window or exhausts memory: the
+  workspace scan now runs off the UI thread, skips junctions and directory
+  symlinks, and stops with a localized notice after a bounded number of entries.
+- Folder and save dialogs now use the platform's asynchronous prompt API, and
+  the initial workspace load starts after window creation, avoiding the
+  re-entrant GPUI borrow panic seen during startup.
+
 ## 0.1.0 - 2026-11-20
 
 ### Added
@@ -17,7 +46,7 @@ All notable changes to Scroll are documented here. The project follows
 - File watching for open documents: clean tabs reload automatically and dirty
   tabs enter conflict resolution.
 - Safe close confirmation with save all, discard, and cancel actions.
-- Bilingual UI coverage for close, read-only, PDF fallback, reload, and search
+- Bilingual UI coverage for close, PDF fallback, reload, and search
   states.
 - Windows CI and tag-driven GitHub Release workflows.
 

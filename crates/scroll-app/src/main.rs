@@ -7,17 +7,20 @@ use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme, Sizable, Theme, ThemeMode};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use markdown_editor::{
+    AtomKind, AtomRef, BlockEditor as MarkdownEditor, BlockEditorEvent, BlockEditorModel,
+    BlockEditorState, BlockEditorStyle, BlockPosition, BlockSelection, ClipboardPolicy,
+    PasteRequest,
+};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
-use scroll_core::document::MarkdownDocument;
+use scroll_core::document::{MarkdownDocument, parse_blocks};
 use scroll_core::export;
 use scroll_core::{FileEntry, Locale, Settings, ThemePreference, Workspace, tr};
 
 const MAX_SEARCH_FILE_BYTES: u64 = 4 * 1024 * 1024;
-const HIGHLIGHT_MS: u64 = 1_800;
 
 actions!(
     scroll,
@@ -34,6 +37,7 @@ actions!(
         ExportPdf,
         CloseTab,
         Cancel,
+        ToggleSourceMode,
     ]
 );
 
@@ -55,6 +59,7 @@ enum CommandId {
     ToggleSidebar,
     ToggleOutline,
     Settings,
+    ToggleSourceMode,
 }
 
 #[derive(Clone)]
@@ -76,7 +81,17 @@ struct Palette {
 
 struct Tab {
     doc: MarkdownDocument,
-    read_only: bool,
+    view: TabView,
+    editor: Option<Entity<BlockEditorState>>,
+    source_editor: Option<Entity<TextareaState>>,
+    scroll: ScrollHandle,
+    subscriptions: Vec<Subscription>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabView {
+    Wysiwyg,
+    Source,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,9 +100,23 @@ enum PendingClose {
     Quit,
 }
 
-struct ActiveBlock {
-    index: usize,
-    editor: Entity<TextareaState>,
+enum ExportOutcome {
+    Exported(PathBuf),
+    PrintPreview,
+    Failed(String),
+}
+
+struct AtomEditor {
+    tab: usize,
+    atom: AtomRef,
+    input: Option<Entity<TextareaState>>,
+    error: Option<String>,
+}
+
+struct LinkEditor {
+    tab: usize,
+    url: Option<SharedString>,
+    input: Option<Entity<InputState>>,
 }
 
 struct FileWatcher {
@@ -139,24 +168,28 @@ struct ScrollApp {
     workspace: Option<Workspace>,
     tabs: Vec<Tab>,
     active_tab: Option<usize>,
-    active_block: Option<ActiveBlock>,
     sidebar_visible: bool,
     outline_visible: bool,
     settings: Settings,
     locale: Locale,
-    scroll: ScrollHandle,
     palette: Option<Palette>,
     settings_open: bool,
     conflict_tab: Option<usize>,
     pending_close: Option<PendingClose>,
     collapsed_dirs: HashSet<PathBuf>,
-    highlighted_block: Option<usize>,
-    highlight_epoch: u64,
+    atom_editor: Option<AtomEditor>,
+    link_editor: Option<LinkEditor>,
+    pending_reveal: Option<(usize, usize, bool)>,
+    pending_source_reload: Option<(usize, String)>,
+    pending_source_toggle: bool,
     file_watcher: Option<FileWatcher>,
     ignored_file_events: HashSet<PathBuf>,
     settings_path: Option<PathBuf>,
     status: String,
     autosave_epoch: u64,
+    workspace_epoch: u64,
+    pending_launch: Option<PathBuf>,
+    prompt_open: bool,
     markdown_extensions: gpui_kit::base::text::MarkdownExtensions,
 }
 
@@ -184,45 +217,54 @@ impl ScrollApp {
             workspace: None,
             tabs: Vec::new(),
             active_tab: None,
-            active_block: None,
             sidebar_visible: true,
             outline_visible: true,
             settings,
             locale,
-            scroll: ScrollHandle::new(),
             palette: None,
             settings_open: false,
             conflict_tab: None,
             pending_close: None,
             collapsed_dirs: HashSet::new(),
-            highlighted_block: None,
-            highlight_epoch: 0,
+            atom_editor: None,
+            link_editor: None,
+            pending_reveal: None,
+            pending_source_reload: None,
+            pending_source_toggle: false,
             file_watcher: None,
             ignored_file_events: HashSet::new(),
             settings_path,
             status: String::new(),
             autosave_epoch: 0,
+            workspace_epoch: 0,
+            pending_launch: launch,
+            prompt_open: false,
             markdown_extensions,
         };
 
-        if let Some(path) = launch {
+        app.start_file_watch_loop(cx);
+        app
+    }
+
+    /// Loads the launch document or the last workspace. Call this once the
+    /// window has finished being created; spawning from the entity constructor
+    /// would schedule work while GPUI still holds its mutable app borrow.
+    fn start_initial_load(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.pending_launch.take() {
             if path.is_file() {
                 let root = path
                     .parent()
                     .map(Path::to_path_buf)
                     .unwrap_or_else(|| path.clone());
-                app.load_workspace(root, cx);
-                app.open_file(path, cx);
+                self.load_workspace_with_document(root, Some(path), cx);
             } else if path.is_dir() {
-                app.load_workspace(path, cx);
+                self.load_workspace(path, cx);
             }
-        } else if let Some(path) = app.settings.last_workspace.clone()
+        } else if let Some(path) = self.settings.last_workspace.clone()
             && path.is_dir()
         {
-            app.load_workspace(path, cx);
+            self.load_workspace(path, cx);
         }
-        app.start_file_watch_loop(cx);
-        app
     }
 
     fn t(&self, key: &'static str) -> String {
@@ -253,40 +295,330 @@ impl ScrollApp {
     }
 
     fn load_workspace(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        match Workspace::open(&path) {
-            Ok(workspace) => {
-                self.workspace = Some(workspace);
-                self.tabs.clear();
-                self.active_tab = None;
-                self.active_block = None;
-                self.pending_close = None;
-                self.collapsed_dirs.clear();
-                self.highlighted_block = None;
-                self.settings.last_workspace = Some(path);
-                self.persist_settings();
-                self.sync_file_watcher();
-                self.status.clear();
-                cx.notify();
-            }
-            Err(error) => {
-                self.set_status(format!("{}: {error}", self.t("app.error")));
-                cx.notify();
-            }
-        }
+        self.load_workspace_with_document(path, None, cx);
+    }
+
+    fn load_workspace_with_document(
+        &mut self,
+        path: PathBuf,
+        document: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        self.workspace_epoch = self.workspace_epoch.wrapping_add(1);
+        let epoch = self.workspace_epoch;
+        let opening = self.t("app.opening_workspace");
+        self.set_status(opening);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let scan_root = path.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { Workspace::open(&scan_root) })
+                .await;
+            let Some(this) = this.upgrade() else {
+                return;
+            };
+            this.update(cx, |state, cx| {
+                if state.workspace_epoch != epoch {
+                    return;
+                }
+                match result {
+                    Ok(workspace) => {
+                        let truncated = workspace.truncated;
+                        let collapsed_dirs = if truncated {
+                            workspace
+                                .entries
+                                .iter()
+                                .filter(|entry| entry.is_dir)
+                                .map(|entry| entry.path.clone())
+                                .collect()
+                        } else {
+                            HashSet::new()
+                        };
+                        state.workspace = Some(workspace);
+                        state.tabs.clear();
+                        state.active_tab = None;
+                        state.pending_close = None;
+                        state.collapsed_dirs = collapsed_dirs;
+                        state.atom_editor = None;
+                        state.link_editor = None;
+                        state.pending_reveal = None;
+                        state.pending_source_reload = None;
+                        state.pending_source_toggle = false;
+                        state.settings.last_workspace = Some(path);
+                        state.persist_settings();
+                        state.sync_file_watcher();
+                        state.set_workspace_status(truncated);
+                        if let Some(document) = document {
+                            state.open_file(document, cx);
+                        } else {
+                            cx.notify();
+                        }
+                    }
+                    Err(error) => {
+                        state.set_status(format!("{}: {error}", state.t("app.error")));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn choose_workspace(&mut self, cx: &mut Context<Self>) {
-        if let Some(path) = rfd::FileDialog::new().pick_folder() {
-            self.load_workspace(path, cx);
+        if self.prompt_open {
+            return;
         }
+        self.prompt_open = true;
+        let prompt = self.t("app.open_folder");
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let response = receiver.await;
+            let Some(this) = this.upgrade() else {
+                return;
+            };
+            this.update(cx, |state, cx| match response {
+                Ok(Ok(Some(paths))) => {
+                    state.prompt_open = false;
+                    if let Some(path) = paths.into_iter().next() {
+                        state.load_workspace(path, cx);
+                    }
+                }
+                Ok(Ok(None)) => {
+                    state.prompt_open = false;
+                }
+                Ok(Err(error)) => {
+                    state.prompt_open = false;
+                    state.set_status(format!("{}: {error}", state.t("app.error")));
+                    cx.notify();
+                }
+                Err(_) => {
+                    state.prompt_open = false;
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn export_html(&mut self, cx: &mut Context<Self>) {
+        if self.prompt_open {
+            return;
+        }
+        if let Some(index) = self.active_tab {
+            self.sync_tab_source(index, cx);
+        }
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let suggested = export::default_export_path(&tab.doc.path);
+        let directory = self.export_directory(&suggested);
+        let file_name = suggested
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("document.html")
+            .to_string();
+        let source = tab.doc.source.clone();
+        let title = tab.doc.title();
+        let root = self
+            .workspace
+            .as_ref()
+            .map(|workspace| workspace.root.clone());
+        self.prompt_open = true;
+        let receiver = cx.prompt_for_new_path(&directory, Some(&file_name));
+        cx.spawn(async move |weak, cx| {
+            let response = receiver.await;
+            let Some(this) = weak.upgrade() else {
+                return;
+            };
+            let destination = this.update(cx, |state, cx| {
+                state.prompt_open = false;
+                match response {
+                    Ok(Ok(Some(destination))) => Some(destination),
+                    Ok(Ok(None)) | Err(_) => None,
+                    Ok(Err(error)) => {
+                        state.set_status(format!("{}: {error}", state.t("app.error")));
+                        cx.notify();
+                        None
+                    }
+                }
+            });
+            let Some(destination) = destination else {
+                return;
+            };
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    match export::export_html(&destination, &source, &title, root.as_deref()) {
+                        Ok(()) => ExportOutcome::Exported(destination.to_path_buf()),
+                        Err(error) => ExportOutcome::Failed(error.to_string()),
+                    }
+                })
+                .await;
+            this.update(cx, |state, cx| {
+                match outcome {
+                    ExportOutcome::Exported(destination) => state.set_status(format!(
+                        "{}: {}",
+                        state.t("app.exported"),
+                        destination.display()
+                    )),
+                    ExportOutcome::PrintPreview => {}
+                    ExportOutcome::Failed(error) => {
+                        state.set_status(format!("{}: {error}", state.t("app.error")));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn export_pdf(&mut self, cx: &mut Context<Self>) {
+        if self.prompt_open {
+            return;
+        }
+        if let Some(index) = self.active_tab {
+            self.sync_tab_source(index, cx);
+        }
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let suggested = export::default_pdf_path(&tab.doc.path);
+        let directory = self.export_directory(&suggested);
+        let file_name = suggested
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("document.pdf")
+            .to_string();
+        let source = tab.doc.source.clone();
+        let title = tab.doc.title();
+        let root = self
+            .workspace
+            .as_ref()
+            .map(|workspace| workspace.root.clone());
+        self.prompt_open = true;
+        let receiver = cx.prompt_for_new_path(&directory, Some(&file_name));
+        cx.spawn(async move |weak, cx| {
+            let response = receiver.await;
+            let Some(this) = weak.upgrade() else {
+                return;
+            };
+            let destination = this.update(cx, |state, cx| {
+                state.prompt_open = false;
+                match response {
+                    Ok(Ok(Some(destination))) => Some(destination),
+                    Ok(Ok(None)) | Err(_) => None,
+                    Ok(Err(error)) => {
+                        state.set_status(format!("{}: {error}", state.t("app.error")));
+                        cx.notify();
+                        None
+                    }
+                }
+            });
+            let Some(destination) = destination else {
+                return;
+            };
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    match export::export_pdf(&destination, &source, &title, root.as_deref()) {
+                        Ok(()) => ExportOutcome::Exported(destination.to_path_buf()),
+                        Err(scroll_core::PdfExportError::BrowserNotFound) => {
+                            match export::write_print_preview(&source, &title)
+                                .and_then(|path| open::that(path).map_err(Into::into))
+                            {
+                                Ok(()) => ExportOutcome::PrintPreview,
+                                Err(error) => ExportOutcome::Failed(error.to_string()),
+                            }
+                        }
+                        Err(error) => ExportOutcome::Failed(error.to_string()),
+                    }
+                })
+                .await;
+            this.update(cx, |state, cx| {
+                match outcome {
+                    ExportOutcome::Exported(destination) => state.set_status(format!(
+                        "{}: {}",
+                        state.t("app.pdf_exported"),
+                        destination.display()
+                    )),
+                    ExportOutcome::PrintPreview => {
+                        let message = state.t("app.pdf_fallback");
+                        state.set_status(message);
+                    }
+                    ExportOutcome::Failed(error) => {
+                        state.set_status(format!("{}: {error}", state.t("app.error")));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn export_directory(&self, suggested: &Path) -> PathBuf {
+        suggested
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                self.workspace
+                    .as_ref()
+                    .map(|workspace| workspace.root.clone())
+            })
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default()
     }
 
     fn refresh_workspace(&mut self, cx: &mut Context<Self>) {
-        if let Some(workspace) = self.workspace.as_mut() {
-            if let Err(error) = workspace.refresh() {
-                self.set_status(format!("{}: {error}", self.t("app.error")));
-            }
-            cx.notify();
+        let Some(root) = self
+            .workspace
+            .as_ref()
+            .map(|workspace| workspace.root.clone())
+        else {
+            return;
+        };
+        self.workspace_epoch = self.workspace_epoch.wrapping_add(1);
+        let epoch = self.workspace_epoch;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { Workspace::open(&root) })
+                .await;
+            let Some(this) = this.upgrade() else {
+                return;
+            };
+            this.update(cx, |state, cx| {
+                if state.workspace_epoch != epoch {
+                    return;
+                }
+                match result {
+                    Ok(workspace) => {
+                        let truncated = workspace.truncated;
+                        state.workspace = Some(workspace);
+                        state.set_workspace_status(truncated);
+                    }
+                    Err(error) => {
+                        state.set_status(format!("{}: {error}", state.t("app.error")));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn set_workspace_status(&mut self, truncated: bool) {
+        if truncated {
+            let message = self.t("app.workspace_truncated");
+            self.set_status(message);
+        } else {
+            self.status.clear();
         }
     }
 
@@ -315,27 +647,35 @@ impl ScrollApp {
     }
 
     fn open_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if self.active_block.is_some() {
-            self.commit_active(cx);
-        }
+        self.atom_editor = None;
+        self.link_editor = None;
         if let Some(index) = self.tabs.iter().position(|tab| tab.doc.path == path) {
             self.active_tab = Some(index);
-            self.active_block = None;
-            self.highlighted_block = None;
+            self.pending_reveal = None;
             cx.notify();
             return;
         }
         match MarkdownDocument::open(&path) {
             Ok(doc) => {
-                let read_only = std::fs::metadata(&path)
+                let large = std::fs::metadata(&path)
                     .map(|metadata| metadata.len() > 10 * 1024 * 1024)
                     .unwrap_or(false);
-                self.tabs.push(Tab { doc, read_only });
+                self.tabs.push(Tab {
+                    doc,
+                    view: TabView::Wysiwyg,
+                    editor: None,
+                    source_editor: None,
+                    scroll: ScrollHandle::new(),
+                    subscriptions: Vec::new(),
+                });
                 self.active_tab = Some(self.tabs.len() - 1);
-                self.active_block = None;
-                self.highlighted_block = None;
+                self.pending_reveal = None;
                 self.sync_file_watcher();
-                self.status.clear();
+                if large {
+                    self.set_status(self.t("app.large_file_warning"));
+                } else {
+                    self.status.clear();
+                }
                 cx.notify();
             }
             Err(error) => {
@@ -349,9 +689,7 @@ impl ScrollApp {
         if index >= self.tabs.len() {
             return;
         }
-        if self.active_block.is_some() {
-            self.commit_active(cx);
-        }
+        self.sync_tab_source(index, cx);
         if self.tabs[index].doc.dirty() {
             self.pending_close = Some(PendingClose::Tab(index));
             cx.notify();
@@ -371,8 +709,30 @@ impl ScrollApp {
             Some(active) if active > index => Some(active - 1),
             active => active,
         };
-        self.active_block = None;
-        self.highlighted_block = None;
+        if self
+            .atom_editor
+            .as_ref()
+            .is_some_and(|editor| editor.tab == index)
+        {
+            self.atom_editor = None;
+        }
+        if self
+            .link_editor
+            .as_ref()
+            .is_some_and(|editor| editor.tab == index)
+        {
+            self.link_editor = None;
+        }
+        if self.pending_reveal.is_some_and(|(tab, _, _)| tab >= index) {
+            self.pending_reveal = None;
+        }
+        if self
+            .pending_source_reload
+            .as_ref()
+            .is_some_and(|(tab, _)| *tab >= index)
+        {
+            self.pending_source_reload = None;
+        }
         self.pending_close = None;
         self.conflict_tab = match self.conflict_tab {
             Some(conflict) if conflict == index => None,
@@ -391,13 +751,75 @@ impl ScrollApp {
             .collect()
     }
 
-    fn save_tab(&mut self, index: usize) -> Result<(), String> {
+    fn sync_tab_source(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self
+            .pending_source_reload
+            .as_ref()
+            .is_some_and(|(tab, _)| *tab == index)
+        {
+            if let Some((_, source)) = self.pending_source_reload.take() {
+                self.update_tab_source(index, source);
+            }
+            return;
+        }
+        let source = self.tabs.get(index).and_then(|tab| match tab.view {
+            TabView::Wysiwyg => tab.editor.as_ref().map(|editor| editor.read(cx).source()),
+            TabView::Source => tab
+                .source_editor
+                .as_ref()
+                .map(|editor| editor.read(cx).value().to_string()),
+        });
+        if let Some(source) = source {
+            self.update_tab_source(index, source);
+        }
+    }
+
+    fn update_tab_source(&mut self, index: usize, source: String) {
+        if let Some(tab) = self.tabs.get_mut(index)
+            && tab.doc.source != source
+        {
+            tab.doc.source = source;
+            tab.doc.blocks = parse_blocks(&tab.doc.source);
+        }
+    }
+
+    fn reload_editors_from_disk(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(source) = self.tabs.get(index).map(|tab| tab.doc.source.clone()) else {
+            return;
+        };
+        if self
+            .atom_editor
+            .as_ref()
+            .is_some_and(|editor| editor.tab == index)
+        {
+            self.atom_editor = None;
+        }
+        if self
+            .link_editor
+            .as_ref()
+            .is_some_and(|editor| editor.tab == index)
+        {
+            self.link_editor = None;
+        }
+        if let Some(editor) = self.tabs.get(index).and_then(|tab| tab.editor.as_ref()) {
+            editor.update(cx, |state, cx| {
+                let _ = state.set_source(&source, cx);
+            });
+        }
+        if self
+            .tabs
+            .get(index)
+            .is_some_and(|tab| tab.source_editor.is_some())
+        {
+            self.pending_source_reload = Some((index, source));
+        }
+    }
+
+    fn save_tab(&mut self, index: usize, cx: &mut Context<Self>) -> Result<(), String> {
+        self.sync_tab_source(index, cx);
         let Some(tab) = self.tabs.get(index) else {
             return Ok(());
         };
-        if tab.read_only {
-            return Ok(());
-        }
         if tab.doc.has_external_change() && tab.doc.dirty() {
             self.conflict_tab = Some(index);
             return Err(self.t("app.conflict"));
@@ -417,11 +839,8 @@ impl ScrollApp {
     }
 
     fn save_active(&mut self, cx: &mut Context<Self>) {
-        if self.active_block.is_some() {
-            self.commit_active(cx);
-        }
         if let Some(index) = self.active_tab {
-            match self.save_tab(index) {
+            match self.save_tab(index, cx) {
                 Ok(()) => self.set_status(self.t("app.saved")),
                 Err(error) => self.set_status(error),
             }
@@ -447,7 +866,7 @@ impl ScrollApp {
                 if let Some(index) = state.active_tab
                     && state.tabs.get(index).is_some_and(|tab| tab.doc.dirty())
                 {
-                    let _ = state.save_tab(index);
+                    let _ = state.save_tab(index, cx);
                     cx.notify();
                 }
             });
@@ -582,9 +1001,7 @@ impl ScrollApp {
             match MarkdownDocument::open(&path) {
                 Ok(document) => {
                     self.tabs[index].doc = document;
-                    if self.active_tab == Some(index) {
-                        self.active_block = None;
-                    }
+                    self.reload_editors_from_disk(index, cx);
                     reloaded = true;
                     changed = true;
                 }
@@ -616,35 +1033,18 @@ impl ScrollApp {
         }
     }
 
-    fn reveal_block(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_tab() else {
+    fn reveal_block(&mut self, index: usize, select: bool, cx: &mut Context<Self>) {
+        let Some(tab_index) = self.active_tab else {
             return;
         };
-        if index >= tab.doc.blocks.len() {
+        if self
+            .tabs
+            .get(tab_index)
+            .is_none_or(|tab| index >= tab.doc.blocks.len())
+        {
             return;
         }
-        if self.active_block.is_some() {
-            self.commit_active(cx);
-        }
-        self.scroll.scroll_to_top_of_item(index + 1);
-        self.highlighted_block = Some(index);
-        self.highlight_epoch = self.highlight_epoch.wrapping_add(1);
-        let epoch = self.highlight_epoch;
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(HIGHLIGHT_MS))
-                .await;
-            let Some(this) = this.upgrade() else {
-                return;
-            };
-            this.update(cx, |state, cx| {
-                if state.highlight_epoch == epoch {
-                    state.highlighted_block = None;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        self.pending_reveal = Some((tab_index, index, select));
         cx.notify();
     }
 
@@ -653,8 +1053,8 @@ impl ScrollApp {
             cx.notify();
             return false;
         }
-        if self.active_block.is_some() {
-            self.commit_active(cx);
+        if let Some(index) = self.active_tab {
+            self.sync_tab_source(index, cx);
         }
         if self.tabs.iter().any(|tab| tab.doc.dirty()) {
             self.pending_close = Some(PendingClose::Quit);
@@ -671,7 +1071,7 @@ impl ScrollApp {
             return;
         };
         for index in self.dirty_tab_indices() {
-            if let Err(error) = self.save_tab(index) {
+            if let Err(error) = self.save_tab(index, cx) {
                 self.pending_close = Some(pending);
                 self.set_status(error);
                 cx.notify();
@@ -698,74 +1098,368 @@ impl ScrollApp {
         cx.notify();
     }
 
-    fn enter_block(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self
-            .active_block
-            .as_ref()
-            .is_some_and(|active| active.index == index)
+    fn editor_style(&self, cx: &App) -> BlockEditorStyle {
+        let colors = self.colors(cx);
+        BlockEditorStyle::default()
+            .with_foreground(colors.text)
+            .with_muted_foreground(colors.muted)
+            .with_caret(colors.accent)
+            .with_selection(colors.accent_soft)
+    }
+
+    fn refresh_editor_styles(&mut self, cx: &mut Context<Self>) {
+        let style = self.editor_style(cx);
+        for tab in &mut self.tabs {
+            if let Some(editor) = tab.editor.as_ref() {
+                editor.update(cx, |state, cx| state.set_editor_style(style.clone(), cx));
+            }
+        }
+    }
+
+    fn ensure_editor(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<BlockEditorState>> {
+        if let Some(editor) = self.tabs.get(index).and_then(|tab| tab.editor.as_ref()) {
+            return Some(editor.clone());
+        }
+        let source = self.tabs.get(index)?.doc.source.clone();
+        let base_dir = self.tabs[index]
+            .doc
+            .path
+            .parent()
+            .unwrap_or_else(|| Path::new(""))
+            .to_path_buf();
+        let extensions = self.markdown_extensions.clone();
+        if BlockEditorModel::from_markdown(&source, extensions.clone()).is_err() {
+            self.tabs[index].view = TabView::Source;
+            self.set_status(self.t("app.parse_error"));
+            return None;
+        }
+        let scroll = self.tabs[index].scroll.clone();
+        let editor = cx.new(|cx| {
+            let mut state = BlockEditorState::new(window, cx)
+                .with_extensions(extensions)
+                .with_base_dir(base_dir)
+                .with_source(&source)
+                .with_clipboard_policy(ClipboardPolicy::Host);
+            state.set_scroll_handle(scroll);
+            state
+        });
+        let style = self.editor_style(cx);
+        editor.update(cx, |state, cx| state.set_editor_style(style, cx));
+        let subscription = cx.subscribe(
+            &editor,
+            move |this, editor, event: &BlockEditorEvent, cx| {
+                this.handle_editor_event(index, &editor, event, cx);
+            },
+        );
+        if let Some(tab) = self.tabs.get_mut(index) {
+            tab.editor = Some(editor.clone());
+            tab.subscriptions.push(subscription);
+        }
+        Some(editor)
+    }
+
+    fn ensure_source_editor(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<TextareaState>> {
+        if let Some(editor) = self
+            .tabs
+            .get(index)
+            .and_then(|tab| tab.source_editor.as_ref())
         {
-            return;
+            return Some(editor.clone());
         }
-        if self.active_block.is_some() {
-            self.commit_active(cx);
-        }
-        let Some(tab) = self.active_tab() else {
-            return;
-        };
-        if tab.read_only {
-            self.set_status(self.t("app.read_only"));
-            cx.notify();
-            return;
-        }
-        let Some(block) = tab.doc.blocks.get(index) else {
-            return;
-        };
-        let source = block.source.clone();
+        let source = self.tabs.get(index)?.doc.source.clone();
         let editor = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .default_value(source)
-                .auto_grow(1, 80)
+                .auto_grow(1, 10_000)
         });
-        let handle = editor.read(cx).focus_handle(cx).clone();
-        window.focus(&handle, cx);
-        cx.subscribe(&editor, |this, _, event: &InputEvent, cx| {
-            if matches!(
-                event,
-                InputEvent::PressEnter {
-                    secondary: true,
-                    ..
-                }
-            ) {
-                this.commit_active(cx);
+        let subscription = cx.subscribe(&editor, move |this, editor, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                let source = editor.read(cx).value().to_string();
+                this.update_tab_source(index, source);
+                this.schedule_autosave(cx);
+                cx.notify();
             }
-        })
-        .detach();
-        self.active_block = Some(ActiveBlock { index, editor });
-        self.highlighted_block = None;
-        cx.notify();
+        });
+        if let Some(tab) = self.tabs.get_mut(index) {
+            tab.source_editor = Some(editor.clone());
+            tab.subscriptions.push(subscription);
+        }
+        Some(editor)
     }
 
-    fn commit_active(&mut self, cx: &mut Context<Self>) {
-        let Some(active) = self.active_block.take() else {
+    fn handle_editor_event(
+        &mut self,
+        index: usize,
+        editor: &Entity<BlockEditorState>,
+        event: &BlockEditorEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            BlockEditorEvent::Changed { .. } => {
+                let source = editor.read(cx).source();
+                self.update_tab_source(index, source);
+                self.schedule_autosave(cx);
+                cx.notify();
+            }
+            BlockEditorEvent::EditAtomRequested { atom } => {
+                self.open_atom_editor(index, atom.clone(), cx);
+            }
+            BlockEditorEvent::EditLinkRequested { url } => {
+                self.atom_editor = None;
+                self.link_editor = Some(LinkEditor {
+                    tab: index,
+                    url: url.clone(),
+                    input: None,
+                });
+                cx.notify();
+            }
+            BlockEditorEvent::LinkClicked { url } => {
+                self.follow_link(index, url, cx);
+            }
+            BlockEditorEvent::PasteRequested { request, item } => {
+                self.paste_clipboard(index, editor, request, item, cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn paste_clipboard(
+        &mut self,
+        index: usize,
+        editor: &Entity<BlockEditorState>,
+        request: &PasteRequest,
+        item: &ClipboardItem,
+        cx: &mut Context<Self>,
+    ) {
+        let images: Vec<_> = item
+            .entries()
+            .iter()
+            .filter_map(|entry| match entry {
+                ClipboardEntry::Image(image) => Some(image),
+                _ => None,
+            })
+            .collect();
+        if images.is_empty() {
+            let text = item.text();
+            editor.update(cx, |state, cx| {
+                state.apply_paste(request, text.as_deref(), cx);
+            });
+            return;
+        }
+
+        let Some(assets) = self.asset_directory(index) else {
+            self.set_status(self.t("app.image_paste_failed"));
+            cx.notify();
+            editor.update(cx, |state, cx| {
+                state.apply_paste(request, None, cx);
+            });
             return;
         };
+        let note_dir = self.tabs[index]
+            .doc
+            .path
+            .parent()
+            .unwrap_or_else(|| Path::new(""))
+            .to_path_buf();
+
+        let mut references = Vec::new();
+        for image in images {
+            match save_clipboard_image(&assets, image.format().extension(), image.bytes()) {
+                Ok(path) => references.push(format!(
+                    "![image]({})",
+                    relative_asset_path(&note_dir, &path)
+                )),
+                Err(error) => {
+                    self.set_status(format!("{}: {error}", self.t("app.image_paste_failed")));
+                    cx.notify();
+                }
+            }
+        }
+        let markdown = references.join("\n\n");
+        editor.update(cx, |state, cx| {
+            if markdown.is_empty() {
+                state.apply_paste(request, None, cx);
+            } else {
+                state.apply_paste(request, Some(&markdown), cx);
+            }
+        });
+    }
+
+    fn asset_directory(&self, index: usize) -> Option<PathBuf> {
+        if let Some(workspace) = self.workspace.as_ref() {
+            return Some(workspace.root.join("assets"));
+        }
+        Some(self.tabs.get(index)?.doc.path.parent()?.join("assets"))
+    }
+
+    fn toggle_source_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(index) = self.active_tab else {
             return;
         };
-        let replacement = active.editor.read(cx).value().to_string();
-        let changed = self
-            .tabs
-            .get_mut(index)
-            .is_some_and(|tab| tab.doc.replace_block(active.index, &replacement));
-        if changed {
-            self.schedule_autosave(cx);
+        self.sync_tab_source(index, cx);
+        let view = match self.tabs[index].view {
+            TabView::Wysiwyg => TabView::Source,
+            TabView::Source => TabView::Wysiwyg,
+        };
+        if view == TabView::Wysiwyg {
+            let source = self.tabs[index].doc.source.clone();
+            let extensions = self.markdown_extensions.clone();
+            if BlockEditorModel::from_markdown(&source, extensions).is_err() {
+                self.set_status(self.t("app.parse_error"));
+                cx.notify();
+                return;
+            }
+            self.tabs[index].view = view;
+            if let Some(editor) = self.ensure_editor(index, window, cx) {
+                editor.update(cx, |state, cx| {
+                    let _ = state.set_source(&source, cx);
+                    state.focus(window, cx);
+                });
+            }
+        } else if let Some(editor) = self.ensure_source_editor(index, window, cx) {
+            self.tabs[index].view = view;
+            let source = self.tabs[index].doc.source.clone();
+            editor.update(cx, |state, cx| {
+                state.set_value(source, window, cx);
+                state.focus(window, cx);
+            });
         }
         cx.notify();
     }
 
-    fn cancel_active(&mut self, cx: &mut Context<Self>) {
-        self.active_block = None;
+    fn apply_pending_reveal(
+        &mut self,
+        index: usize,
+        editor: &Entity<BlockEditorState>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((tab, block, select)) = self.pending_reveal else {
+            return;
+        };
+        if tab != index {
+            return;
+        }
+        self.pending_reveal = None;
+        let selection = {
+            let state = editor.read(cx);
+            block_selection(state.model(), block, select)
+        };
+        if let Some(selection) = selection {
+            editor.update(cx, |state, cx| {
+                let _ = state.set_selection(selection, cx);
+                state.reveal_caret(cx);
+            });
+        }
+    }
+
+    fn open_atom_editor(&mut self, tab: usize, atom: AtomRef, cx: &mut Context<Self>) {
+        self.link_editor = None;
+        self.atom_editor = Some(AtomEditor {
+            tab,
+            atom,
+            input: None,
+            error: None,
+        });
         cx.notify();
+    }
+
+    fn apply_atom_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut editor) = self.atom_editor.take() else {
+            return;
+        };
+        let Some(input) = editor.input.clone() else {
+            self.atom_editor = Some(editor);
+            return;
+        };
+        let markdown = input.read(cx).value().to_string();
+        let Some(target) = self.tabs.get(editor.tab).and_then(|tab| tab.editor.clone()) else {
+            self.atom_editor = Some(editor);
+            return;
+        };
+        let result = target.update(cx, |state, cx| {
+            state.replace_atom(&editor.atom, &markdown, cx)
+        });
+        match result {
+            Ok(()) => {
+                target.update(cx, |state, cx| state.focus(window, cx));
+                cx.notify();
+            }
+            Err(error) => {
+                editor.error = Some(error.to_string());
+                self.atom_editor = Some(editor);
+                cx.notify();
+            }
+        }
+    }
+
+    fn remove_atom_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.atom_editor.take() else {
+            return;
+        };
+        let Some(target) = self.tabs.get(editor.tab).and_then(|tab| tab.editor.clone()) else {
+            return;
+        };
+        let result = target.update(cx, |state, cx| state.remove_atom(&editor.atom, cx));
+        match result {
+            Ok(()) => {
+                target.update(cx, |state, cx| state.focus(window, cx));
+                cx.notify();
+            }
+            Err(error) => {
+                self.set_status(error.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    fn apply_link_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.link_editor.take() else {
+            return;
+        };
+        let Some(input) = editor.input.clone() else {
+            self.link_editor = Some(editor);
+            return;
+        };
+        let url = input.read(cx).value().to_string();
+        let Some(target) = self.tabs.get(editor.tab).and_then(|tab| tab.editor.clone()) else {
+            return;
+        };
+        let url = url.trim();
+        target.update(cx, |state, cx| {
+            state.set_link((!url.is_empty()).then_some(url), cx);
+            state.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn follow_link(&mut self, tab: usize, url: &str, cx: &mut Context<Self>) {
+        if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:") {
+            if let Err(error) = open::that_detached(url) {
+                self.set_status(format!("{}: {error}", self.t("app.error")));
+            }
+            cx.notify();
+            return;
+        }
+        let Some(base) = self.tabs.get(tab).and_then(|tab| tab.doc.path.parent()) else {
+            return;
+        };
+        let path = base.join(url);
+        if path.is_file() {
+            self.open_file(path, cx);
+        } else {
+            self.set_status(self.t("app.link_not_found"));
+            cx.notify();
+        }
     }
 
     fn toggle_language(&mut self, cx: &mut Context<Self>) {
@@ -854,6 +1548,7 @@ impl ScrollApp {
                     CommandId::ToggleSidebar,
                     CommandId::ToggleOutline,
                     CommandId::Settings,
+                    CommandId::ToggleSourceMode,
                 ]
                 .into_iter()
                 .filter(|command| {
@@ -921,7 +1616,7 @@ impl ScrollApp {
                     .active_tab()
                     .and_then(|tab| tab.doc.block_index_for_line(line))
                 {
-                    self.reveal_block(index, cx);
+                    self.reveal_block(index, true, cx);
                 }
             }
             PaletteItem::Command(command) => self.execute_command(command, cx),
@@ -939,6 +1634,7 @@ impl ScrollApp {
             CommandId::ToggleSidebar => self.t("app.toggle_sidebar"),
             CommandId::ToggleOutline => self.t("app.toggle_outline"),
             CommandId::Settings => self.t("app.settings"),
+            CommandId::ToggleSourceMode => self.t("app.toggle_source_mode"),
         }
     }
 
@@ -965,6 +1661,7 @@ impl ScrollApp {
                     None,
                     cx,
                 );
+                self.refresh_editor_styles(cx);
                 self.persist_settings();
                 cx.notify();
             }
@@ -980,85 +1677,11 @@ impl ScrollApp {
                 self.settings_open = !self.settings_open;
                 cx.notify();
             }
-        }
-    }
-
-    fn export_html(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_tab() else {
-            return;
-        };
-        let suggested = export::default_export_path(&tab.doc.path);
-        let Some(destination) = rfd::FileDialog::new()
-            .set_file_name(
-                suggested
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("document.html"),
-            )
-            .add_filter("HTML", &["html", "htm"])
-            .save_file()
-        else {
-            return;
-        };
-        let source = tab.doc.source.clone();
-        let title = tab.doc.title();
-        let root = self
-            .workspace
-            .as_ref()
-            .map(|workspace| workspace.root.clone());
-        match export::export_html(&destination, &source, &title, root.as_deref()) {
-            Ok(()) => self.set_status(format!(
-                "{}: {}",
-                self.t("app.exported"),
-                destination.display()
-            )),
-            Err(error) => self.set_status(format!("{}: {error}", self.t("app.error"))),
-        }
-        cx.notify();
-    }
-
-    fn export_pdf(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_tab() else {
-            return;
-        };
-        let suggested = export::default_pdf_path(&tab.doc.path);
-        let Some(destination) = rfd::FileDialog::new()
-            .set_file_name(
-                suggested
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("document.pdf"),
-            )
-            .add_filter("PDF", &["pdf"])
-            .save_file()
-        else {
-            return;
-        };
-        let source = tab.doc.source.clone();
-        let title = tab.doc.title();
-        let root = self
-            .workspace
-            .as_ref()
-            .map(|workspace| workspace.root.clone());
-        match export::export_pdf(&destination, &source, &title, root.as_deref()) {
-            Ok(()) => self.set_status(format!(
-                "{}: {}",
-                self.t("app.pdf_exported"),
-                destination.display()
-            )),
-            Err(scroll_core::PdfExportError::BrowserNotFound) => {
-                match export::write_print_preview(&source, &title)
-                    .and_then(|path| open::that(path).map_err(Into::into))
-                {
-                    Ok(()) => self.set_status(self.t("app.pdf_fallback")),
-                    Err(error) => {
-                        self.set_status(format!("{}: {error}", self.t("app.error")));
-                    }
-                }
+            CommandId::ToggleSourceMode => {
+                self.pending_source_toggle = true;
+                cx.notify();
             }
-            Err(error) => self.set_status(format!("{}: {error}", self.t("app.error"))),
         }
-        cx.notify();
     }
 
     fn resolve_conflict_keep_local(&mut self, cx: &mut Context<Self>) {
@@ -1069,6 +1692,7 @@ impl ScrollApp {
             self.conflict_tab = None;
             return;
         };
+        self.sync_tab_source(index, cx);
         match self.tabs[index].doc.save() {
             Ok(()) => {
                 self.conflict_tab = None;
@@ -1094,8 +1718,8 @@ impl ScrollApp {
         match MarkdownDocument::open(&path) {
             Ok(doc) => {
                 self.tabs[index].doc = doc;
+                self.reload_editors_from_disk(index, cx);
                 self.conflict_tab = None;
-                self.active_block = None;
                 self.set_status(self.t("app.external_reload"));
             }
             Err(error) => self.set_status(format!("{}: {error}", self.t("app.error"))),
@@ -1159,7 +1783,11 @@ impl ScrollApp {
     }
 
     fn on_cancel(&mut self, _: &Cancel, _: &mut Window, cx: &mut Context<Self>) {
-        if self.pending_close.is_some() {
+        if self.atom_editor.is_some() {
+            self.atom_editor = None;
+        } else if self.link_editor.is_some() {
+            self.link_editor = None;
+        } else if self.pending_close.is_some() {
             self.pending_close = None;
         } else if self.conflict_tab.is_some() {
             self.conflict_tab = None;
@@ -1167,10 +1795,17 @@ impl ScrollApp {
             self.settings_open = false;
         } else if self.palette.is_some() {
             self.palette = None;
-        } else if self.active_block.is_some() {
-            self.active_block = None;
         }
         cx.notify();
+    }
+
+    fn on_toggle_source_mode(
+        &mut self,
+        _: &ToggleSourceMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_source_mode(window, cx);
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1351,8 +1986,9 @@ impl ScrollApp {
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.active_tab = Some(index);
-                        this.active_block = None;
-                        this.highlighted_block = None;
+                        this.atom_editor = None;
+                        this.link_editor = None;
+                        this.pending_reveal = None;
                         cx.notify();
                     }))
                     .child(
@@ -1386,162 +2022,86 @@ impl ScrollApp {
             .into_any_element()
     }
 
-    fn render_editor(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.pending_source_toggle {
+            self.pending_source_toggle = false;
+            self.toggle_source_mode(window, cx);
+        }
         let colors = self.colors(cx);
-        let Some(tab) = self.active_tab() else {
+        let Some(index) = self.active_tab else {
             return self.render_empty_editor(cx);
         };
-        let tab_index = self.active_tab.unwrap_or_default();
-        let doc = tab.doc.clone();
-        let base = doc.path.parent().map(Path::to_path_buf).unwrap_or_default();
         let content_width = px(self.settings.content_width + 80.0);
-        let mut children: Vec<AnyElement> = Vec::new();
-        for (index, block) in doc.blocks.iter().enumerate() {
-            let is_active = self
-                .active_block
-                .as_ref()
-                .is_some_and(|active| active.index == index);
-            let is_highlighted = self.highlighted_block == Some(index);
-            if is_active {
-                let Some(active) = self.active_block.as_ref() else {
-                    continue;
+        let inner = match self.tabs[index].view {
+            TabView::Wysiwyg => {
+                let Some(editor) = self.ensure_editor(index, window, cx) else {
+                    return self.render_source_mode(index, window, cx);
                 };
-                let editor = active.editor.clone();
-                children.push(
-                    div()
-                        .w_full()
-                        .max_w(content_width)
-                        .mx_auto()
-                        .px(px(40.))
-                        .child(
-                            div()
-                                .id(("active-block", index))
-                                .my_2()
-                                .pl_4()
-                                .border_l_2()
-                                .border_color(colors.accent)
-                                .child(
-                                    div()
-                                        .mb_2()
-                                        .text_xs()
-                                        .text_color(colors.accent)
-                                        .child(self.t("app.edit_hint")),
-                                )
-                                .child(
-                                    div().rounded_md().bg(colors.app_bg).p_3().child(
-                                        Textarea::new(&editor)
-                                            .appearance(false)
-                                            .bordered(false)
-                                            .w_full()
-                                            .text_size(px(self.settings.font_size - 1.0))
-                                            .font_family(cx.theme().mono_font_family.clone()),
-                                    ),
-                                )
-                                .child(
-                                    div()
-                                        .mt_2()
-                                        .flex()
-                                        .gap_2()
-                                        .child(
-                                            Button::new(("commit-block", index))
-                                                .label(self.t("app.done"))
-                                                .primary()
-                                                .small()
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.commit_active(cx)
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new(("cancel-block", index))
-                                                .label(self.t("app.cancel"))
-                                                .ghost()
-                                                .small()
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.cancel_active(cx)
-                                                })),
-                                        ),
-                                ),
-                        )
-                        .into_any_element(),
-                );
-                continue;
-            }
-
-            let source = block.source.clone();
-            let block_id = block.id;
-            let extensions = self.markdown_extensions.clone();
-            let base = base.clone();
-            let view = TextView::markdown(
-                ElementId::Name(format!("block-{tab_index}-{block_id}").into()),
-                source,
-            )
-            .selectable(false)
-            .scrollable(false)
-            .markdown_extensions(extensions)
-            .image_source(move |uri| {
-                let raw = uri.as_ref();
-                if raw.starts_with("http://")
-                    || raw.starts_with("https://")
-                    || raw.starts_with("data:")
-                {
-                    return ImageSource::from(raw.to_string());
-                }
-                let path = Path::new(raw);
-                let resolved = if path.is_absolute() {
-                    path.to_path_buf()
-                } else {
-                    base.join(path)
-                };
-                ImageSource::from(resolved)
-            });
-            children.push(
+                self.apply_pending_reveal(index, &editor, cx);
                 div()
                     .w_full()
                     .max_w(content_width)
                     .mx_auto()
                     .px(px(40.))
-                    .child(
-                        div()
-                            .id(("block-view", index))
-                            .min_h(px(self.settings.font_size * 1.5))
-                            .py_1()
-                            .px_2()
-                            .rounded_md()
-                            .cursor_text()
-                            .when(is_highlighted, |this| this.bg(colors.accent_soft))
-                            .hover(|style| style.bg(colors.app_bg))
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.reveal_block(index, cx)),
-                            )
-                            .child(view),
-                    )
-                    .into_any_element(),
-            );
-        }
-
+                    .py_2()
+                    .child(MarkdownEditor::new(&editor).w_full().min_h(px(400.)))
+                    .into_any_element()
+            }
+            TabView::Source => self.render_source_mode(index, window, cx),
+        };
+        let scroll = self.tabs[index].scroll.clone();
         div()
             .id("editor-scroll")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .track_scroll(&self.scroll)
+            .track_scroll(&scroll)
             .bg(colors.paper)
             .text_size(px(self.settings.font_size))
             .line_height(px(self.settings.font_size * 1.8))
-            .child(div().h(px(52.)))
-            .children(children)
-            .when(doc.blocks.is_empty(), |this| {
-                this.child(
-                    div()
-                        .max_w(content_width)
-                        .mx_auto()
-                        .px(px(40.))
-                        .py_12()
-                        .text_color(colors.muted)
-                        .child(self.t("app.no_document")),
-                )
-            })
+            .child(div().h(px(24.)))
+            .child(inner)
             .child(div().h(px(80.)))
+            .into_any_element()
+    }
+
+    fn render_source_mode(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(editor) = self.ensure_source_editor(index, window, cx) else {
+            return div().into_any_element();
+        };
+        let reload = if self
+            .pending_source_reload
+            .as_ref()
+            .is_some_and(|(tab, _)| *tab == index)
+        {
+            self.pending_source_reload.take().map(|(_, source)| source)
+        } else {
+            None
+        };
+        if let Some(source) = reload {
+            editor.update(cx, |state, cx| state.set_value(source, window, cx));
+        }
+        let content_width = px(self.settings.content_width + 80.0);
+        div()
+            .w_full()
+            .max_w(content_width)
+            .mx_auto()
+            .px(px(40.))
+            .py_2()
+            .child(
+                Textarea::new(&editor)
+                    .appearance(false)
+                    .bordered(false)
+                    .w_full()
+                    .min_h(px(400.))
+                    .text_size(px(self.settings.font_size))
+                    .font_family(cx.theme().mono_font_family.clone()),
+            )
             .into_any_element()
     }
 
@@ -1613,6 +2173,7 @@ impl ScrollApp {
             items.push(
                 div()
                     .id(("outline", index))
+                    .debug_selector(move || format!("outline-item-{index}"))
                     .pl(px(8.0 + (level.saturating_sub(1)) as f32 * 12.0))
                     .py_1()
                     .text_sm()
@@ -1624,7 +2185,7 @@ impl ScrollApp {
                     })
                     .hover(|style| style.text_color(colors.accent))
                     .on_click(
-                        cx.listener(move |this, _, window, cx| this.enter_block(index, window, cx)),
+                        cx.listener(move |this, _, _, cx| this.reveal_block(index, false, cx)),
                     )
                     .child(title),
             );
@@ -1747,17 +2308,6 @@ impl ScrollApp {
                     .small()
                     .on_click(cx.listener(|this, _, _, cx| this.export_pdf(cx))),
             )
-            .child(
-                Button::new("top-settings")
-                    .label("⚙")
-                    .ghost()
-                    .small()
-                    .tooltip(self.t("app.settings"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.settings_open = true;
-                        cx.notify();
-                    })),
-            )
             .into_any_element()
     }
 
@@ -1777,6 +2327,10 @@ impl ScrollApp {
         } else {
             (0, 0, 0, String::new())
         };
+        let mode = self.active_tab().map(|tab| match tab.view {
+            TabView::Wysiwyg => self.t("app.wysiwyg_mode"),
+            TabView::Source => self.t("app.source_mode"),
+        });
         div()
             .h(px(28.))
             .px_4()
@@ -1797,6 +2351,17 @@ impl ScrollApp {
             .child(format!("{chars} {}", self.t("app.characters")))
             .child(format!("{minutes} {}", self.t("app.reading_time")))
             .child(save)
+            .when_some(mode, |this, mode| {
+                this.child(
+                    Button::new("status-mode")
+                        .label(mode)
+                        .text()
+                        .compact()
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.toggle_source_mode(window, cx)),
+                        ),
+                )
+            })
             .child(
                 Button::new("status-language")
                     .label(if self.locale == Locale::ZhCn {
@@ -2023,6 +2588,7 @@ impl ScrollApp {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.settings.theme = ThemePreference::System;
                                     apply_theme(&this.settings, window, cx);
+                                    this.refresh_editor_styles(cx);
                                     this.persist_settings();
                                     cx.notify();
                                 }))
@@ -2037,6 +2603,7 @@ impl ScrollApp {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.settings.theme = ThemePreference::Light;
                                     apply_theme(&this.settings, window, cx);
+                                    this.refresh_editor_styles(cx);
                                     this.persist_settings();
                                     cx.notify();
                                 }))
@@ -2051,6 +2618,7 @@ impl ScrollApp {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.settings.theme = ThemePreference::Dark;
                                     apply_theme(&this.settings, window, cx);
+                                    this.refresh_editor_styles(cx);
                                     this.persist_settings();
                                     cx.notify();
                                 }))
@@ -2151,6 +2719,255 @@ impl ScrollApp {
             .justify_between()
             .child(div().text_sm().child(label))
             .child(div().flex().items_center().gap_2().children(controls))
+            .into_any_element()
+    }
+
+    fn render_atom_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(tab) = self.atom_editor.as_ref().map(|editor| editor.tab) else {
+            return div().into_any_element();
+        };
+        let kind = self
+            .atom_editor
+            .as_ref()
+            .map(|editor| editor.atom.kind())
+            .unwrap_or(AtomKind::Other);
+        let title = match kind {
+            AtomKind::InlineMath | AtomKind::BlockMath => self.t("app.edit_formula"),
+            AtomKind::Mermaid => self.t("app.edit_diagram"),
+            AtomKind::Other => self.t("app.edit_atom"),
+        };
+        let apply = self.t("app.apply");
+        let remove = self.t("app.remove");
+        let cancel = self.t("app.cancel");
+        if self
+            .atom_editor
+            .as_ref()
+            .is_some_and(|editor| editor.input.is_none())
+        {
+            let initial = self
+                .atom_editor
+                .as_ref()
+                .map(|editor| editor.atom.markdown().to_string())
+                .unwrap_or_default();
+            let input = cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .default_value(initial)
+                    .auto_grow(2, 12)
+            });
+            let handle = input.read(cx).focus_handle(cx).clone();
+            window.focus(&handle, cx);
+            if let Some(editor) = self.atom_editor.as_mut() {
+                editor.input = Some(input);
+            }
+        }
+        let (input, error) = self
+            .atom_editor
+            .as_ref()
+            .map(|editor| (editor.input.clone(), editor.error.clone()))
+            .unwrap_or((None, None));
+        let Some(input) = input else {
+            return div().into_any_element();
+        };
+        let colors = self.colors(cx);
+        div()
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x00000066))
+            .flex()
+            .justify_center()
+            .items_center()
+            .child(
+                div()
+                    .w(px(560.))
+                    .rounded_lg()
+                    .bg(colors.paper)
+                    .border_1()
+                    .border_color(colors.border)
+                    .p_5()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .mt_2()
+                            .text_xs()
+                            .text_color(colors.muted)
+                            .child(self.t("app.atom_editor_hint")),
+                    )
+                    .child(
+                        div().mt_3().rounded_md().bg(colors.app_bg).p_2().child(
+                            Textarea::new(&input)
+                                .appearance(false)
+                                .bordered(false)
+                                .w_full()
+                                .min_h(px(120.))
+                                .text_size(px(self.settings.font_size - 1.0))
+                                .font_family(cx.theme().mono_font_family.clone()),
+                        ),
+                    )
+                    .when_some(error, |this, error| {
+                        this.child(
+                            div()
+                                .mt_2()
+                                .text_xs()
+                                .text_color(colors.accent)
+                                .child(error),
+                        )
+                    })
+                    .child(
+                        div()
+                            .mt_4()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new(("atom-remove", tab))
+                                    .label(remove)
+                                    .ghost()
+                                    .small()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.remove_atom_editor(window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new(("atom-cancel", tab))
+                                    .label(cancel)
+                                    .ghost()
+                                    .small()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.atom_editor = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new(("atom-apply", tab))
+                                    .label(apply)
+                                    .primary()
+                                    .small()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.apply_atom_editor(window, cx)
+                                    })),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_link_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(tab) = self.link_editor.as_ref().map(|editor| editor.tab) else {
+            return div().into_any_element();
+        };
+        let title = self.t("app.edit_link");
+        let placeholder = self.t("app.link_placeholder");
+        let apply = self.t("app.apply");
+        let remove = self.t("app.remove_link");
+        let cancel = self.t("app.cancel");
+        if self
+            .link_editor
+            .as_ref()
+            .is_some_and(|editor| editor.input.is_none())
+        {
+            let initial = self
+                .link_editor
+                .as_ref()
+                .and_then(|editor| editor.url.as_ref().map(ToString::to_string))
+                .unwrap_or_default();
+            let input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(placeholder)
+                    .default_value(initial)
+            });
+            let handle = input.read(cx).focus_handle(cx).clone();
+            window.focus(&handle, cx);
+            if let Some(editor) = self.link_editor.as_mut() {
+                editor.input = Some(input);
+            }
+        }
+        let input = self
+            .link_editor
+            .as_ref()
+            .and_then(|editor| editor.input.clone());
+        let Some(input) = input else {
+            return div().into_any_element();
+        };
+        let colors = self.colors(cx);
+        div()
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x00000066))
+            .flex()
+            .justify_center()
+            .items_center()
+            .child(
+                div()
+                    .w(px(480.))
+                    .rounded_lg()
+                    .bg(colors.paper)
+                    .border_1()
+                    .border_color(colors.border)
+                    .p_5()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .child(
+                        div().mt_3().rounded_md().bg(colors.app_bg).p_2().child(
+                            Input::new(&input)
+                                .appearance(false)
+                                .bordered(false)
+                                .w_full(),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .mt_4()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new(("link-remove", tab))
+                                    .label(remove)
+                                    .ghost()
+                                    .small()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if let Some(input) = this
+                                            .link_editor
+                                            .as_ref()
+                                            .and_then(|editor| editor.input.clone())
+                                        {
+                                            input.update(cx, |state, cx| {
+                                                state.set_value("", window, cx)
+                                            });
+                                        }
+                                        this.apply_link_editor(window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new(("link-cancel", tab))
+                                    .label(cancel)
+                                    .ghost()
+                                    .small()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.link_editor = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new(("link-apply", tab))
+                                    .label(apply)
+                                    .primary()
+                                    .small()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.apply_link_editor(window, cx)
+                                    })),
+                            ),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -2326,6 +3143,7 @@ impl Render for ScrollApp {
             .on_action(cx.listener(Self::on_export_pdf))
             .on_action(cx.listener(Self::on_close_tab))
             .on_action(cx.listener(Self::on_cancel))
+            .on_action(cx.listener(Self::on_toggle_source_mode))
             .child(
                 div()
                     .flex_1()
@@ -2340,16 +3158,41 @@ impl Render for ScrollApp {
                             .flex_col()
                             .child(self.render_topbar(cx))
                             .child(self.render_tabs(cx))
-                            .child(self.render_editor(cx))
+                            .child(self.render_editor(window, cx))
                             .child(self.render_statusbar(cx)),
                     )
                     .child(outline),
             )
             .child(self.render_palette(cx))
             .child(self.render_settings(cx))
+            .child(self.render_atom_editor(window, cx))
+            .child(self.render_link_editor(window, cx))
             .child(self.render_conflict(cx))
             .child(self.render_close_confirm(cx))
     }
+}
+
+fn block_selection(model: &BlockEditorModel, index: usize, select: bool) -> Option<BlockSelection> {
+    let document = model.document();
+    let top = document.root().children().nth(index)?;
+    let leaf = first_caret_leaf(top)?;
+    let start = BlockPosition::new(leaf.id(), 0);
+    Some(if select {
+        let end = leaf.text().map_or(0, str::len);
+        BlockSelection::Text {
+            anchor: start,
+            head: BlockPosition::new(leaf.id(), end),
+        }
+    } else {
+        BlockSelection::caret(start)
+    })
+}
+
+fn first_caret_leaf(block: markdown_editor::BlockRef<'_>) -> Option<markdown_editor::BlockRef<'_>> {
+    if block.text().is_some() {
+        return Some(block);
+    }
+    block.children().find_map(first_caret_leaf)
 }
 
 fn apply_theme(settings: &Settings, window: &mut Window, cx: &mut App) {
@@ -2395,6 +3238,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-e", ExportHtml, None),
         KeyBinding::new("ctrl-shift-s", ExportPdf, None),
         KeyBinding::new("ctrl-w", CloseTab, None),
+        KeyBinding::new("ctrl-/", ToggleSourceMode, None),
         KeyBinding::new("escape", Cancel, None),
     ]);
 }
@@ -2421,11 +3265,84 @@ fn read_searchable(path: &Path) -> Option<String> {
     std::fs::read_to_string(path).ok()
 }
 
+fn save_clipboard_image(
+    directory: &Path,
+    extension: &str,
+    bytes: &[u8],
+) -> anyhow::Result<PathBuf> {
+    use std::io::Write as _;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    std::fs::create_dir_all(directory)?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or_default();
+    for attempt in 0..1000 {
+        let name = if attempt == 0 {
+            format!("image-{stamp}.{extension}")
+        } else {
+            format!("image-{stamp}-{attempt}.{extension}")
+        };
+        let path = directory.join(name);
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if let Err(error) = file.write_all(bytes) {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(error.into());
+        }
+        if let Err(error) = file.flush() {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(error.into());
+        }
+        return Ok(path);
+    }
+    anyhow::bail!("could not allocate an image file name")
+}
+
+fn relative_asset_path(note_dir: &Path, asset: &Path) -> String {
+    relative_path(note_dir, asset)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn relative_path(from: &Path, to: &Path) -> PathBuf {
+    let from: Vec<_> = from.components().collect();
+    let to: Vec<_> = to.components().collect();
+    let shared = from
+        .iter()
+        .zip(&to)
+        .take_while(|(left, right)| left == right)
+        .count();
+
+    let mut relative = PathBuf::new();
+    for _ in shared..from.len() {
+        relative.push("..");
+    }
+    for component in &to[shared..] {
+        relative.push(component.as_os_str());
+    }
+    if relative.as_os_str().is_empty() {
+        relative.push(".");
+    }
+    relative
+}
+
 fn main() {
     let launch = std::env::args_os().nth(1).map(PathBuf::from);
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
         scroll_editor::init();
+        markdown_editor::init(cx);
         bind_keys(cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds {
@@ -2435,27 +3352,30 @@ fn main() {
             window_min_size: Some(size(px(960.), px(640.))),
             ..Default::default()
         };
-        gpui_kit::open_window(options, cx, |window, cx| {
+        let (_, view) = gpui_kit::open_window(options, cx, |window, cx| {
             let launch = launch.clone();
             let view = cx.new(|cx| ScrollApp::new(window, cx, launch));
             install_window_close_handler(window, cx, view.clone());
             view
         })
         .expect("failed to open Scroll window");
+        view.update(cx, |app, cx| app.start_initial_load(cx));
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_SEARCH_FILE_BYTES, PaletteItem, PendingClose, ScrollApp, install_window_close_handler,
-        read_searchable,
+        AtomKind, BlockPosition, BlockSelection, MAX_SEARCH_FILE_BYTES, PaletteItem, PendingClose,
+        ScrollApp, TabView, block_selection, install_window_close_handler, read_searchable,
+        relative_asset_path,
     };
     use ::gpui::{
-        AppContext, Context, TestAppContext, VisualTestContext, Window, WindowHandle, px, size,
+        AppContext, ClipboardItem, Context, Image, ImageFormat, Modifiers, TestAppContext,
+        VisualTestContext, Window, WindowHandle, px, size,
     };
     use scroll_core::Locale;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     struct Fixture {
         _directory: tempfile::TempDir,
@@ -2499,7 +3419,8 @@ mod tests {
                 )
             });
             window
-                .update(cx, |_, window, cx| {
+                .update(cx, |app, window, cx| {
+                    app.start_initial_load(cx);
                     let view = cx.entity();
                     install_window_close_handler(window, cx, view);
                 })
@@ -2508,6 +3429,7 @@ mod tests {
                 window.draw(cx).clear(cx);
             })
             .unwrap();
+            cx.run_until_parked();
             Self {
                 _directory: directory,
                 root,
@@ -2533,30 +3455,81 @@ mod tests {
     }
 
     #[::gpui::test]
-    fn edits_commit_and_save_a_block(cx: &mut TestAppContext) {
+    fn edits_update_source_and_save(cx: &mut TestAppContext) {
         let fixture = Fixture::new(cx);
         let path = fixture.root.join("alpha.md");
         fixture.update(cx, |app, window, cx| {
             app.open_file(path.clone(), cx);
-            let paragraph = app.tabs[0]
-                .doc
-                .blocks
-                .iter()
-                .position(|block| block.kind == scroll_core::BlockKind::Paragraph)
-                .unwrap();
-            app.enter_block(paragraph, window, cx);
-            let editor = app.active_block.as_ref().unwrap().editor.clone();
+            let editor = app.ensure_editor(0, window, cx).unwrap();
             editor.update(cx, |state, cx| {
-                state.set_value("Edited paragraph.", window, cx);
+                state.set_source("Edited paragraph.\n", cx).unwrap();
             });
-            app.commit_active(cx);
+            app.sync_tab_source(0, cx);
             assert!(app.tabs[0].doc.dirty());
-            app.save_tab(0).unwrap();
+            app.save_tab(0, cx).unwrap();
             assert!(!app.tabs[0].doc.dirty());
         });
 
         let saved = std::fs::read_to_string(path).unwrap();
         assert!(saved.contains("Edited paragraph."));
+    }
+
+    #[::gpui::test]
+    fn pasting_an_image_saves_it_and_inserts_a_relative_reference(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(cx);
+        let path = fixture.root.join("alpha.md");
+        fixture.update(cx, |app, window, cx| {
+            app.open_file(path, cx);
+            let editor = app.ensure_editor(0, window, cx).unwrap();
+            editor.update(cx, |state, cx| {
+                let block = state.model().document().root().children().nth(1).unwrap();
+                let end = block.text().map_or(0, str::len);
+                state
+                    .set_selection(
+                        BlockSelection::caret(BlockPosition::new(block.id(), end)),
+                        cx,
+                    )
+                    .unwrap();
+                state.paste(
+                    ClipboardItem::from(Image::from_bytes(
+                        ImageFormat::Png,
+                        b"\x89PNG\r\n\x1a\n".to_vec(),
+                    )),
+                    false,
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+
+        fixture.update(cx, |app, _, _| {
+            let assets = app.workspace.as_ref().unwrap().root.join("assets");
+            let files: Vec<_> = std::fs::read_dir(&assets)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(files.len(), 1);
+            assert!(files[0].ends_with(".png"));
+            assert!(
+                app.tabs[0]
+                    .doc
+                    .source
+                    .contains(&format!("assets/{}", files[0]))
+            );
+        });
+    }
+
+    #[test]
+    fn assets_are_referenced_relative_to_the_note_directory() {
+        let asset = PathBuf::from("C:/workspace/assets/image-1.png");
+        assert_eq!(
+            relative_asset_path(Path::new("C:/workspace"), &asset),
+            "assets/image-1.png"
+        );
+        assert_eq!(
+            relative_asset_path(Path::new("C:/workspace/notes"), &asset),
+            "../assets/image-1.png"
+        );
     }
 
     #[::gpui::test]
@@ -2595,8 +3568,14 @@ mod tests {
             );
             let block = app.active_tab().unwrap().doc.block_index_for_line(line);
             assert!(block.is_some());
-            assert_eq!(app.highlighted_block, block);
+            assert_eq!(app.pending_reveal, block.map(|block| (0, block, true)));
             assert!(app.palette.is_none());
+        });
+        fixture.render(cx);
+        fixture.update(cx, |app, _, cx| {
+            assert!(app.pending_reveal.is_none());
+            let editor = app.tabs[0].editor.as_ref().unwrap().read(cx);
+            assert!(!editor.selection().is_collapsed());
         });
     }
 
@@ -2628,27 +3607,87 @@ mod tests {
     }
 
     #[::gpui::test]
-    fn outline_reveal_scrolls_without_entering_edit_mode(cx: &mut TestAppContext) {
+    fn choosing_a_workspace_uses_the_platform_folder_prompt(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(cx);
+        let target = fixture.root.join("notes");
+        fixture.update(cx, |app, _, cx| app.choose_workspace(cx));
+        assert!(cx.did_prompt_for_paths());
+
+        let selected = target.clone();
+        cx.simulate_path_prompt_response(move |options| {
+            assert!(options.directories);
+            assert!(!options.files);
+            assert!(!options.multiple);
+            Some(vec![selected])
+        });
+        cx.run_until_parked();
+
+        fixture.update(cx, |app, _, _| {
+            assert_eq!(app.workspace.as_ref().unwrap().root, target);
+        });
+    }
+
+    #[::gpui::test]
+    fn outline_reveal_moves_the_caret_to_the_heading(cx: &mut TestAppContext) {
         let fixture = Fixture::new(cx);
         let path = fixture.root.join("long.md");
         fixture.update(cx, |app, _, cx| {
             app.open_file(path, cx);
             let last = app.tabs[0].doc.blocks.len() - 1;
-            app.reveal_block(last, cx);
-            assert!(app.active_block.is_none());
-            assert_eq!(app.highlighted_block, Some(last));
+            app.reveal_block(last, false, cx);
+            assert_eq!(app.pending_reveal, Some((0, last, false)));
         });
         fixture.render(cx);
         fixture.render(cx);
-        fixture.update(cx, |app, _, _| {
-            assert!(
-                app.scroll.top_item() > 0,
-                "top={} max={:?} target={:?}",
-                app.scroll.top_item(),
-                app.scroll.max_offset(),
-                app.scroll.bounds_for_item(app.tabs[0].doc.blocks.len())
-            );
+        fixture.update(cx, |app, _, cx| {
+            assert!(app.pending_reveal.is_none());
+            assert!(app.tabs[0].editor.is_some());
+            let editor = app.tabs[0].editor.as_ref().unwrap().read(cx);
+            assert!(editor.selection().is_collapsed());
         });
+    }
+
+    #[::gpui::test]
+    fn clicking_outline_title_scrolls_to_heading(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(cx);
+        let path = fixture.root.join("long.md");
+        let end_index = fixture.update(cx, |app, _, cx| {
+            app.open_file(path, cx);
+            app.tabs[0]
+                .doc
+                .outline()
+                .into_iter()
+                .find(|(_, title, _)| title == "End")
+                .map(|(_, _, index)| index)
+                .unwrap()
+        });
+        assert_eq!(end_index, 41);
+
+        let mut visual = VisualTestContext::from_window(fixture.window.into(), cx);
+        let draw = |visual: &mut VisualTestContext| {
+            visual.update(|window, cx| {
+                window.draw(cx).clear(cx);
+            });
+        };
+        draw(&mut visual);
+        let bounds = visual
+            .debug_bounds("outline-item-41")
+            .expect("outline item should be laid out");
+        visual.simulate_click(bounds.center(), Modifiers::default());
+        draw(&mut visual);
+
+        fixture
+            .window
+            .update(&mut visual, |app, _, cx| {
+                assert!(app.pending_reveal.is_none());
+                let editor = app.tabs[0].editor.as_ref().unwrap().clone();
+                let expected = {
+                    let state = editor.read(cx);
+                    block_selection(state.model(), end_index, false)
+                };
+                assert_eq!(editor.read(cx).selection().clone(), expected.unwrap());
+            })
+            .unwrap();
     }
 
     #[::gpui::test]
@@ -2789,13 +3828,103 @@ mod tests {
     }
 
     #[::gpui::test]
+    fn source_mode_round_trips_the_document(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(cx);
+        let path = fixture.root.join("alpha.md");
+        fixture.update(cx, |app, window, cx| {
+            app.open_file(path, cx);
+            app.toggle_source_mode(window, cx);
+            assert_eq!(app.tabs[0].view, TabView::Source);
+            let source_editor = app.tabs[0].source_editor.clone().unwrap();
+            source_editor.update(cx, |state, cx| {
+                state.set_value("# Changed\n\nFrom source.\n", window, cx);
+            });
+            app.sync_tab_source(0, cx);
+            assert!(app.tabs[0].doc.source.contains("From source."));
+        });
+        fixture.render(cx);
+        fixture.update(cx, |app, window, cx| {
+            app.toggle_source_mode(window, cx);
+            assert_eq!(app.tabs[0].view, TabView::Wysiwyg);
+            let editor = app.tabs[0].editor.as_ref().unwrap().read(cx);
+            assert!(editor.source().contains("From source."));
+        });
+    }
+
+    #[::gpui::test]
+    fn formula_atom_is_editable_in_place(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(cx);
+        let path = fixture.root.join("formula.md");
+        std::fs::write(&path, "Formula $x$.\n").unwrap();
+        fixture.update(cx, |app, window, cx| {
+            app.open_file(path, cx);
+            let editor = app.ensure_editor(0, window, cx).unwrap();
+            let atom = editor.update(cx, |state, cx| {
+                let block = state.model().document().root().children().next().unwrap();
+                let text = block.text().unwrap();
+                let offset = text.find('\u{FFFC}').unwrap();
+                state
+                    .set_selection(
+                        BlockSelection::Text {
+                            anchor: BlockPosition::new(block.id(), offset),
+                            head: BlockPosition::new(block.id(), offset + 3),
+                        },
+                        cx,
+                    )
+                    .unwrap();
+                state.atom_at_selection().unwrap()
+            });
+            assert_eq!(atom.kind(), AtomKind::InlineMath);
+            editor
+                .update(cx, |state, cx| state.replace_atom(&atom, "$y$", cx))
+                .unwrap();
+            assert!(editor.read(cx).source().contains("$y$"));
+        });
+        cx.run_until_parked();
+        fixture.update(cx, |app, _, _| {
+            assert!(app.tabs[0].doc.source.contains("$y$"));
+        });
+    }
+
+    #[::gpui::test]
+    fn mermaid_block_atom_is_editable_in_place(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(cx);
+        let path = fixture.root.join("diagram.md");
+        std::fs::write(&path, "```mermaid\ngraph TD; A-->B\n```\n").unwrap();
+        fixture.update(cx, |app, window, cx| {
+            app.open_file(path, cx);
+            let editor = app.ensure_editor(0, window, cx).unwrap();
+            let atom = editor.update(cx, |state, cx| {
+                let block = state.model().document().root().children().next().unwrap();
+                state
+                    .set_selection(
+                        BlockSelection::Blocks {
+                            anchor: block.id(),
+                            head: block.id(),
+                        },
+                        cx,
+                    )
+                    .unwrap();
+                state.atom_at_selection().unwrap()
+            });
+            assert_eq!(atom.kind(), AtomKind::Mermaid);
+            editor
+                .update(cx, |state, cx| {
+                    state.replace_atom(&atom, "```mermaid\ngraph TD; A-->C\n```", cx)
+                })
+                .unwrap();
+            assert!(editor.read(cx).source().contains("A-->C"));
+        });
+    }
+
+    #[::gpui::test]
     fn own_save_does_not_create_a_conflict(cx: &mut TestAppContext) {
         let fixture = Fixture::new(cx);
         let path = fixture.root.join("alpha.md");
         fixture.update(cx, |app, _, cx| {
             app.open_file(path.clone(), cx);
             app.tabs[0].doc.source.push_str("\nSaved locally.\n");
-            app.save_tab(0).unwrap();
+            app.save_tab(0, cx).unwrap();
             app.handle_file_event(&path, cx);
             assert!(app.conflict_tab.is_none());
             assert!(app.tabs[0].doc.source.ends_with("Saved locally.\n"));

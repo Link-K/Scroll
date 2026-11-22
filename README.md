@@ -2,15 +2,20 @@
 
 Scroll is a local-first Markdown writing app for Windows built with Rust and
 [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui). It keeps
-documents as plain `.md` files, renders Markdown with math and Mermaid support,
-and edits content block by block.
+documents as plain `.md` files and edits them in a Typora-style live canvas,
+with math, Mermaid, tables, and a source-mode escape hatch.
 
-Version 0.1.0 targets Windows x64. The release is unsigned and does not include
+Version 0.2.0 targets Windows x64. The release is unsigned and does not include
 automatic updates.
 
 ## Features
 
-- Block-based Markdown editing with autosave and explicit save controls.
+- Live WYSIWYG Markdown editing with headings, lists, quotes, code, tables,
+  task lists, images, math, and Mermaid diagrams.
+- Pasting an image saves it to the workspace `assets` folder and inserts a
+  relative reference in the note.
+- `Ctrl+/` source mode for exact Markdown editing and recovery.
+- Formula and diagram source popups from the rendered document.
 - Workspace tree with collapsible folders, quick open, and full-text search.
 - Search results jump to the matching block and briefly highlight it.
 - Outline navigation scrolls to headings without entering edit mode.
@@ -19,7 +24,7 @@ automatic updates.
 - Safe close handling: save all, discard, or cancel when tabs have unsaved work.
 - Bilingual UI (Simplified Chinese and English).
 - HTML export and real PDF export through Edge, Chrome, Chromium, or Brave.
-- Read-only mode for Markdown files larger than 10 MiB.
+- Large files open in the editor with a non-blocking performance warning.
 
 PDF export runs the installed Chromium browser in headless mode with a private
 temporary profile and a 30-second timeout. If no supported browser is found,
@@ -90,6 +95,8 @@ tag.
   and export.
 - `crates/scroll-editor`: GPUI Markdown extensions for math and Mermaid.
 - `crates/scroll-app`: the desktop application, file watcher, and UI tests.
+- `vendor/gpui-kit-markdown-editor`: the pinned block-based WYSIWYG editor with
+  Scroll's local extension, image-path, and atom-editing patches.
 - `installer/`: Inno Setup installer source.
 - `scripts/`: release packaging helpers.
 - `.github/workflows/`: Windows CI and release automation.
