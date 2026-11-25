@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <clipPath id="tile">
+      <rect x="64" y="64" width="896" height="896" rx="220"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#tile)">
+    <rect x="64" y="64" width="896" height="896" fill="#b85c38"/>
+    <rect x="64" y="690" width="896" height="270" fill="#9e4b2d" opacity=".2"/>
+  </g>
+  <rect x="278" y="252" width="468" height="520" rx="20" fill="#fffdf8"/>
+  <path d="M292 304v414M732 304v414" stroke="#7e3f28" stroke-width="14" stroke-linecap="round" opacity=".7"/>
+  <rect x="204" y="204" width="616" height="124" rx="62" fill="#fffdf8" stroke="#7e3f28" stroke-width="16"/>
+  <rect x="204" y="696" width="616" height="124" rx="62" fill="#fffdf8" stroke="#7e3f28" stroke-width="16"/>
+  <path d="M250 260h524M250 764h524" stroke="#efd9c6" stroke-width="18" stroke-linecap="round"/>
+  <rect x="368" y="396" width="300" height="46" rx="23" fill="#3a2a22"/>
+  <rect x="368" y="494" width="232" height="46" rx="23" fill="#3a2a22" opacity=".78"/>
+  <circle cx="242" cy="266" r="28" fill="#e7c7ad"/>
+  <circle cx="242" cy="758" r="28" fill="#e7c7ad"/>
+</svg>

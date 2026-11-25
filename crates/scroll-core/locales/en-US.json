@@ -32,6 +32,8 @@
     "app.language": "Language",
     "app.font_size": "Font size",
     "app.content_width": "Content width",
+    "app.decrease": "Decrease",
+    "app.increase": "Increase",
     "app.autosave": "Autosave",
     "app.on": "On",
     "app.off": "Off",

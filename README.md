@@ -23,6 +23,8 @@ automatic updates.
   documents.
 - Safe close handling: save all, discard, or cancel when tabs have unsaved work.
 - Bilingual UI (Simplified Chinese and English).
+- Native Windows app icon plus a consistent Lucide icon set across the shell.
+- Reduced-motion-aware transitions for panels, tabs, selections, and dialogs.
 - HTML export and real PDF export through Edge, Chrome, Chromium, or Brave.
 - Large files open in the editor with a non-blocking performance warning.
 
@@ -95,6 +97,7 @@ tag.
   and export.
 - `crates/scroll-editor`: GPUI Markdown extensions for math and Mermaid.
 - `crates/scroll-app`: the desktop application, file watcher, and UI tests.
+- `assets/`: the Scroll SVG/ICO brand assets embedded in the app and installer.
 - `vendor/gpui-kit-markdown-editor`: the pinned block-based WYSIWYG editor with
   Scroll's local extension, image-path, and atom-editing patches.
 - `installer/`: Inno Setup installer source.

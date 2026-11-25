@@ -32,6 +32,8 @@
     "app.language": "语言",
     "app.font_size": "正文字号",
     "app.content_width": "内容宽度",
+    "app.decrease": "减小",
+    "app.increase": "增大",
     "app.autosave": "自动保存",
     "app.on": "开",
     "app.off": "关",

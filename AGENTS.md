@@ -22,6 +22,7 @@ Scroll is a Rust workspace with three crates:
 
 Supporting files:
 
+- `assets/`: the Scroll brand SVG/PNG sources and the multi-size Windows ICO.
 - `crates/scroll-core/locales/`: paired `zh-CN.json` and `en-US.json` catalogs.
 - `installer/Scroll.iss`: Inno Setup source for the per-user Windows installer.
 - `scripts/package.ps1`: builds the staged release directory and portable ZIP.

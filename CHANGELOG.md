@@ -5,6 +5,20 @@ All notable changes to Scroll are documented here. The project follows
 
 ## Unreleased
 
+### Added
+
+- Native Scroll app icon across the executable, taskbar, shortcuts, portable
+  build, and Inno Setup installer.
+- A consistent Lucide icon set for the sidebar, tabs, toolbars, palette, and
+  dialogs.
+- Restrained transitions for panel visibility, tabs, selections, folder
+  indicators, and dialog entry/exit, with Windows reduced-motion support.
+
+### Fixed
+
+- Clicking a tab's close button no longer exits the app when the click bubbles
+  to the tab row and selects the removed tab.
+
 ## 0.2.0 - 2026-11-22
 
 ### Added

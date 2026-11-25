@@ -3,11 +3,12 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::{ActiveTheme, Sizable, Theme, ThemeMode};
+use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, Theme, ThemeMode};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use markdown_editor::{
@@ -20,7 +21,22 @@ use scroll_core::document::{MarkdownDocument, parse_blocks};
 use scroll_core::export;
 use scroll_core::{FileEntry, Locale, Settings, ThemePreference, Workspace, tr};
 
+mod ui_motion;
+
 const MAX_SEARCH_FILE_BYTES: u64 = 4 * 1024 * 1024;
+static BRAND_IMAGE: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    Arc::new(Image::from_bytes(
+        ImageFormat::Png,
+        include_bytes!("../../../assets/scroll-256.png").to_vec(),
+    ))
+});
+
+fn brand_image(size: f32) -> impl IntoElement {
+    img(ImageSource::Image(BRAND_IMAGE.clone()))
+        .w(px(size))
+        .h(px(size))
+        .object_fit(ObjectFit::Contain)
+}
 
 actions!(
     scroll,
@@ -77,6 +93,7 @@ struct Palette {
     kind: PaletteKind,
     input: Entity<InputState>,
     selected: usize,
+    closing: bool,
 }
 
 struct Tab {
@@ -111,12 +128,14 @@ struct AtomEditor {
     atom: AtomRef,
     input: Option<Entity<TextareaState>>,
     error: Option<String>,
+    closing: bool,
 }
 
 struct LinkEditor {
     tab: usize,
     url: Option<SharedString>,
     input: Option<Entity<InputState>>,
+    closing: bool,
 }
 
 struct FileWatcher {
@@ -174,6 +193,7 @@ struct ScrollApp {
     locale: Locale,
     palette: Option<Palette>,
     settings_open: bool,
+    settings_closing: bool,
     conflict_tab: Option<usize>,
     pending_close: Option<PendingClose>,
     collapsed_dirs: HashSet<PathBuf>,
@@ -191,6 +211,8 @@ struct ScrollApp {
     pending_launch: Option<PathBuf>,
     prompt_open: bool,
     markdown_extensions: gpui_kit::base::text::MarkdownExtensions,
+    sidebar_motion: gpui_kit::base::motion::TransitionState<f32>,
+    outline_motion: gpui_kit::base::motion::TransitionState<f32>,
 }
 
 impl ScrollApp {
@@ -223,6 +245,7 @@ impl ScrollApp {
             locale,
             palette: None,
             settings_open: false,
+            settings_closing: false,
             conflict_tab: None,
             pending_close: None,
             collapsed_dirs: HashSet::new(),
@@ -240,6 +263,8 @@ impl ScrollApp {
             pending_launch: launch,
             prompt_open: false,
             markdown_extensions,
+            sidebar_motion: Default::default(),
+            outline_motion: Default::default(),
         };
 
         app.start_file_watch_loop(cx);
@@ -281,6 +306,20 @@ impl ScrollApp {
 
     fn set_status(&mut self, message: impl Into<String>) {
         self.status = message.into();
+    }
+
+    fn schedule_overlay_clear(cx: &mut Context<Self>, clear: impl FnOnce(&mut Self) + 'static) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(ui_motion::OVERLAY_EXIT)
+                .await;
+            this.update(cx, |state, cx| {
+                clear(state);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn persist_settings(&mut self) {
@@ -1220,6 +1259,7 @@ impl ScrollApp {
                     tab: index,
                     url: url.clone(),
                     input: None,
+                    closing: false,
                 });
                 cx.notify();
             }
@@ -1369,51 +1409,66 @@ impl ScrollApp {
             atom,
             input: None,
             error: None,
+            closing: false,
         });
         cx.notify();
     }
 
     fn apply_atom_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(mut editor) = self.atom_editor.take() else {
+        let Some((tab, atom, input, closing)) = self.atom_editor.as_ref().map(|editor| {
+            (
+                editor.tab,
+                editor.atom.clone(),
+                editor.input.clone(),
+                editor.closing,
+            )
+        }) else {
             return;
         };
-        let Some(input) = editor.input.clone() else {
-            self.atom_editor = Some(editor);
+        if closing {
+            return;
+        }
+        let Some(input) = input else {
             return;
         };
         let markdown = input.read(cx).value().to_string();
-        let Some(target) = self.tabs.get(editor.tab).and_then(|tab| tab.editor.clone()) else {
-            self.atom_editor = Some(editor);
+        let Some(target) = self.tabs.get(tab).and_then(|tab| tab.editor.clone()) else {
             return;
         };
-        let result = target.update(cx, |state, cx| {
-            state.replace_atom(&editor.atom, &markdown, cx)
-        });
+        let result = target.update(cx, |state, cx| state.replace_atom(&atom, &markdown, cx));
         match result {
             Ok(()) => {
                 target.update(cx, |state, cx| state.focus(window, cx));
-                cx.notify();
+                self.close_atom_editor(cx);
             }
             Err(error) => {
-                editor.error = Some(error.to_string());
-                self.atom_editor = Some(editor);
+                if let Some(editor) = self.atom_editor.as_mut() {
+                    editor.error = Some(error.to_string());
+                }
                 cx.notify();
             }
         }
     }
 
     fn remove_atom_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(editor) = self.atom_editor.take() else {
+        let Some((tab, atom, closing)) = self
+            .atom_editor
+            .as_ref()
+            .map(|editor| (editor.tab, editor.atom.clone(), editor.closing))
+        else {
             return;
         };
-        let Some(target) = self.tabs.get(editor.tab).and_then(|tab| tab.editor.clone()) else {
+        if closing {
+            return;
+        }
+        let Some(target) = self.tabs.get(tab).and_then(|tab| tab.editor.clone()) else {
             return;
         };
-        let result = target.update(cx, |state, cx| state.remove_atom(&editor.atom, cx));
+        let result = target.update(cx, |state, cx| state.remove_atom(&atom, cx));
         match result {
             Ok(()) => {
                 target.update(cx, |state, cx| state.focus(window, cx));
-                cx.notify();
+                self.close_atom_editor(cx);
             }
             Err(error) => {
                 self.set_status(error.to_string());
@@ -1423,15 +1478,21 @@ impl ScrollApp {
     }
 
     fn apply_link_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(editor) = self.link_editor.take() else {
+        let Some((tab, input, closing)) = self
+            .link_editor
+            .as_ref()
+            .map(|editor| (editor.tab, editor.input.clone(), editor.closing))
+        else {
             return;
         };
-        let Some(input) = editor.input.clone() else {
-            self.link_editor = Some(editor);
+        if closing {
+            return;
+        }
+        let Some(input) = input else {
             return;
         };
         let url = input.read(cx).value().to_string();
-        let Some(target) = self.tabs.get(editor.tab).and_then(|tab| tab.editor.clone()) else {
+        let Some(target) = self.tabs.get(tab).and_then(|tab| tab.editor.clone()) else {
             return;
         };
         let url = url.trim();
@@ -1439,7 +1500,7 @@ impl ScrollApp {
             state.set_link((!url.is_empty()).then_some(url), cx);
             state.focus(window, cx);
         });
-        cx.notify();
+        self.close_link_editor(cx);
     }
 
     fn follow_link(&mut self, tab: usize, url: &str, cx: &mut Context<Self>) {
@@ -1497,13 +1558,89 @@ impl ScrollApp {
             kind,
             input,
             selected: 0,
+            closing: false,
         });
         cx.notify();
     }
 
     fn close_palette(&mut self, cx: &mut Context<Self>) {
-        self.palette = None;
+        let Some(palette) = self.palette.as_mut() else {
+            return;
+        };
+        if palette.closing {
+            return;
+        }
+        palette.closing = true;
         cx.notify();
+        Self::schedule_overlay_clear(cx, |state| {
+            if state
+                .palette
+                .as_ref()
+                .is_some_and(|palette| palette.closing)
+            {
+                state.palette = None;
+            }
+        });
+    }
+
+    fn open_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings_open = true;
+        self.settings_closing = false;
+        cx.notify();
+    }
+
+    fn close_settings(&mut self, cx: &mut Context<Self>) {
+        if !self.settings_open || self.settings_closing {
+            return;
+        }
+        self.settings_closing = true;
+        cx.notify();
+        Self::schedule_overlay_clear(cx, |state| {
+            if state.settings_closing {
+                state.settings_open = false;
+                state.settings_closing = false;
+            }
+        });
+    }
+
+    fn close_atom_editor(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.atom_editor.as_mut() else {
+            return;
+        };
+        if editor.closing {
+            return;
+        }
+        editor.closing = true;
+        cx.notify();
+        Self::schedule_overlay_clear(cx, |state| {
+            if state
+                .atom_editor
+                .as_ref()
+                .is_some_and(|editor| editor.closing)
+            {
+                state.atom_editor = None;
+            }
+        });
+    }
+
+    fn close_link_editor(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.link_editor.as_mut() else {
+            return;
+        };
+        if editor.closing {
+            return;
+        }
+        editor.closing = true;
+        cx.notify();
+        Self::schedule_overlay_clear(cx, |state| {
+            if state
+                .link_editor
+                .as_ref()
+                .is_some_and(|editor| editor.closing)
+            {
+                state.link_editor = None;
+            }
+        });
     }
 
     fn palette_query(&self, cx: &App) -> String {
@@ -1605,7 +1742,10 @@ impl ScrollApp {
     }
 
     fn activate_palette_item(&mut self, item: PaletteItem, cx: &mut Context<Self>) {
-        self.palette = None;
+        if self.palette.as_ref().is_some_and(|palette| palette.closing) {
+            return;
+        }
+        self.close_palette(cx);
         match item {
             PaletteItem::File(path) => {
                 self.open_file(path, cx);
@@ -1751,8 +1891,11 @@ impl ScrollApp {
     }
 
     fn on_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
-        self.settings_open = !self.settings_open;
-        cx.notify();
+        if self.settings_open && !self.settings_closing {
+            self.close_settings(cx);
+        } else {
+            self.open_settings(cx);
+        }
     }
 
     fn on_quick_open(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
@@ -1784,17 +1927,17 @@ impl ScrollApp {
 
     fn on_cancel(&mut self, _: &Cancel, _: &mut Window, cx: &mut Context<Self>) {
         if self.atom_editor.is_some() {
-            self.atom_editor = None;
+            self.close_atom_editor(cx);
         } else if self.link_editor.is_some() {
-            self.link_editor = None;
+            self.close_link_editor(cx);
         } else if self.pending_close.is_some() {
             self.pending_close = None;
         } else if self.conflict_tab.is_some() {
             self.conflict_tab = None;
         } else if self.settings_open {
-            self.settings_open = false;
+            self.close_settings(cx);
         } else if self.palette.is_some() {
-            self.palette = None;
+            self.close_palette(cx);
         }
         cx.notify();
     }
@@ -1808,7 +1951,7 @@ impl ScrollApp {
         self.toggle_source_mode(window, cx);
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = self.colors(cx);
         let workspace_name = self
             .workspace
@@ -1821,7 +1964,7 @@ impl ScrollApp {
         let mut entries: Vec<AnyElement> = Vec::new();
         if let Some(workspace) = self.workspace.as_ref() {
             for entry in workspace.visible_entries(&self.collapsed_dirs) {
-                entries.push(self.render_file_entry(entry, cx));
+                entries.push(self.render_file_entry(entry, window, cx));
             }
         }
 
@@ -1844,16 +1987,24 @@ impl ScrollApp {
                     .border_color(colors.border)
                     .child(
                         div()
-                            .text_lg()
-                            .font_weight(FontWeight::BOLD)
-                            .child("Scroll"),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(brand_image(22.0))
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child("Scroll"),
+                            ),
                     )
                     .child(
                         Button::new("sidebar-new")
-                            .label("＋")
+                            .icon(IconName::Plus)
                             .ghost()
                             .small()
                             .tooltip(self.t("app.new_note"))
+                            .accessibility_label(self.t("app.new_note"))
                             .on_click(cx.listener(|this, _, _, cx| this.new_note(cx))),
                     ),
             )
@@ -1873,9 +2024,11 @@ impl ScrollApp {
                     )
                     .child(
                         Button::new("sidebar-refresh")
-                            .label("↻")
+                            .icon(IconName::RefreshCw)
                             .ghost()
                             .compact()
+                            .tooltip(self.t("app.refresh"))
+                            .accessibility_label(self.t("app.refresh"))
                             .on_click(cx.listener(|this, _, _, cx| this.refresh_workspace(cx))),
                     ),
             )
@@ -1897,25 +2050,32 @@ impl ScrollApp {
                     .child(
                         Button::new("sidebar-open")
                             .label(self.t("app.open_folder"))
+                            .icon(IconName::FolderOpen)
                             .ghost()
                             .small()
                             .on_click(cx.listener(|this, _, _, cx| this.choose_workspace(cx))),
                     )
                     .child(
                         Button::new("sidebar-settings")
-                            .label("⚙")
+                            .icon(IconName::Settings)
                             .ghost()
                             .small()
+                            .tooltip(self.t("app.settings"))
+                            .accessibility_label(self.t("app.settings"))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.settings_open = true;
-                                cx.notify();
+                                this.open_settings(cx);
                             })),
                     ),
             )
             .into_any_element()
     }
 
-    fn render_file_entry(&self, entry: &FileEntry, cx: &mut Context<Self>) -> AnyElement {
+    fn render_file_entry(
+        &self,
+        entry: &FileEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let colors = self.colors(cx);
         let path = entry.path.clone();
         let is_dir = entry.is_dir;
@@ -1923,6 +2083,25 @@ impl ScrollApp {
         let active = self
             .active_tab()
             .is_some_and(|tab| tab.doc.path == entry.path);
+        let path_key = entry.path.to_string_lossy().to_string();
+        let background = gpui_kit::base::motion::transition(
+            ("file-active", path_key.clone()),
+            if active {
+                colors.accent_soft
+            } else {
+                colors.accent_soft.opacity(0.0)
+            },
+            ui_motion::fast_transition(),
+            window,
+            cx,
+        );
+        let chevron_turn = gpui_kit::base::motion::transition(
+            ("folder-chevron", path_key),
+            if collapsed { 0.0 } else { 1.0 },
+            ui_motion::fast_transition(),
+            window,
+            cx,
+        );
         div()
             .id(ElementId::Name(
                 format!("file-{}", entry.path.to_string_lossy()).into(),
@@ -1934,7 +2113,7 @@ impl ScrollApp {
             .items_center()
             .gap_2()
             .rounded_md()
-            .when(active, |this| this.bg(colors.accent_soft))
+            .bg(background)
             .hover(|style| style.bg(colors.accent_soft))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1946,13 +2125,31 @@ impl ScrollApp {
             }))
             .child(
                 div()
-                    .text_xs()
-                    .text_color(if is_dir { colors.muted } else { colors.accent })
-                    .child(if is_dir {
-                        if collapsed { "▸" } else { "▾" }
-                    } else {
-                        "·"
+                    .size(px(14.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(is_dir, |this| {
+                        this.child(
+                            Icon::new(IconName::ChevronRight)
+                                .with_size(px(13.))
+                                .text_color(colors.muted)
+                                .rotate(radians(std::f32::consts::FRAC_PI_2 * chevron_turn)),
+                        )
                     }),
+            )
+            .child(
+                Icon::new(if is_dir {
+                    if collapsed {
+                        IconName::FolderClosed
+                    } else {
+                        IconName::FolderOpen
+                    }
+                } else {
+                    IconName::FileText
+                })
+                .with_size(px(14.))
+                .text_color(if is_dir { colors.muted } else { colors.accent }),
             )
             .child(
                 div()
@@ -1964,33 +2161,69 @@ impl ScrollApp {
             .into_any_element()
     }
 
-    fn render_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_tabs(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = self.colors(cx);
         let mut tabs = Vec::new();
         for (index, tab) in self.tabs.iter().enumerate() {
             let active = self.active_tab == Some(index);
+            let active_progress = gpui_kit::base::motion::transition(
+                (("tab", index), "active"),
+                if active { 1.0 } else { 0.0 },
+                ui_motion::fast_transition(),
+                window,
+                cx,
+            );
+            let background = gpui_kit::base::motion::transition(
+                (("tab", index), "background"),
+                if active { colors.paper } else { colors.sidebar },
+                ui_motion::fast_transition(),
+                window,
+                cx,
+            );
+            let icon_color = gpui_kit::base::motion::transition(
+                (("tab", index), "icon"),
+                if active { colors.accent } else { colors.muted },
+                ui_motion::fast_transition(),
+                window,
+                cx,
+            );
             tabs.push(
                 div()
                     .id(("tab", index))
+                    .relative()
                     .h_full()
                     .px_3()
                     .flex()
                     .items_center()
                     .gap_2()
+                    .bg(background)
                     .border_r_1()
                     .border_color(colors.border)
-                    .when(active, |this| {
-                        this.bg(colors.paper)
-                            .border_t_1()
-                            .border_color(colors.accent)
-                    })
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .h(px(2.))
+                            .bg(colors.accent)
+                            .opacity(active_progress),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        if index >= this.tabs.len() {
+                            return;
+                        }
                         this.active_tab = Some(index);
                         this.atom_editor = None;
                         this.link_editor = None;
                         this.pending_reveal = None;
                         cx.notify();
                     }))
+                    .child(
+                        Icon::new(IconName::FileText)
+                            .with_size(px(14.))
+                            .text_color(icon_color),
+                    )
                     .child(
                         div()
                             .text_sm()
@@ -2000,14 +2233,16 @@ impl ScrollApp {
                     )
                     .child(
                         Button::new(("tab-close", index))
-                            .label("×")
+                            .icon(IconName::Close)
                             .ghost()
                             .compact()
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.request_close_tab(index, cx)
-                                }),
-                            ),
+                            .debug_selector(move || format!("tab-close-{index}"))
+                            .tooltip(self.t("app.close_tab"))
+                            .accessibility_label(self.t("app.close_tab"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.request_close_tab(index, cx)
+                            })),
                     ),
             );
         }
@@ -2117,9 +2352,10 @@ impl ScrollApp {
             .flex_col()
             .items_center()
             .gap_4()
+            .child(brand_image(64.0))
             .child(
                 div()
-                    .text_size(px(42.))
+                    .text_2xl()
                     .font_weight(FontWeight::BOLD)
                     .text_color(colors.accent)
                     .child("Scroll"),
@@ -2140,6 +2376,7 @@ impl ScrollApp {
             .child(
                 Button::new("welcome-open")
                     .label(self.t("app.open_folder"))
+                    .icon(IconName::FolderOpen)
                     .primary()
                     .on_click(cx.listener(|this, _, _, cx| this.choose_workspace(cx))),
             );
@@ -2148,6 +2385,7 @@ impl ScrollApp {
             content = content.child(
                 Button::new("welcome-new")
                     .label(self.t("app.new_note"))
+                    .icon(IconName::Plus)
                     .ghost()
                     .on_click(cx.listener(|this, _, _, cx| this.new_note(cx))),
             );
@@ -2236,10 +2474,15 @@ impl ScrollApp {
             .border_color(colors.border)
             .child(
                 Button::new("top-sidebar")
-                    .label("☰")
+                    .icon(if self.sidebar_visible {
+                        IconName::PanelLeftClose
+                    } else {
+                        IconName::PanelLeftOpen
+                    })
                     .ghost()
                     .small()
                     .tooltip(self.t("app.toggle_sidebar"))
+                    .accessibility_label(self.t("app.toggle_sidebar"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.sidebar_visible = !this.sidebar_visible;
                         cx.notify();
@@ -2266,10 +2509,11 @@ impl ScrollApp {
             )
             .child(
                 Button::new("top-quick-open")
-                    .label("⌕")
+                    .icon(IconName::Search)
                     .ghost()
                     .small()
                     .tooltip(self.t("app.quick_open"))
+                    .accessibility_label(self.t("app.quick_open"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_palette(PaletteKind::QuickOpen, window, cx)
                     })),
@@ -2277,6 +2521,7 @@ impl ScrollApp {
             .child(
                 Button::new("top-search")
                     .label(self.t("app.search"))
+                    .icon(IconName::Search)
                     .ghost()
                     .small()
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -2285,10 +2530,15 @@ impl ScrollApp {
             )
             .child(
                 Button::new("top-outline")
-                    .label("≡")
+                    .icon(if self.outline_visible {
+                        IconName::PanelRightClose
+                    } else {
+                        IconName::PanelRightOpen
+                    })
                     .ghost()
                     .small()
                     .tooltip(self.t("app.toggle_outline"))
+                    .accessibility_label(self.t("app.toggle_outline"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.outline_visible = !this.outline_visible;
                         cx.notify();
@@ -2297,6 +2547,7 @@ impl ScrollApp {
             .child(
                 Button::new("top-export")
                     .label(self.t("app.export_html"))
+                    .icon(IconName::Globe)
                     .ghost()
                     .small()
                     .on_click(cx.listener(|this, _, _, cx| this.export_html(cx))),
@@ -2304,6 +2555,7 @@ impl ScrollApp {
             .child(
                 Button::new("top-export-pdf")
                     .label(self.t("app.export_pdf"))
+                    .icon(IconName::FileText)
                     .ghost()
                     .small()
                     .on_click(cx.listener(|this, _, _, cx| this.export_pdf(cx))),
@@ -2377,17 +2629,26 @@ impl ScrollApp {
             .into_any_element()
     }
 
-    fn render_palette(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_palette(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = self.colors(cx);
         let Some(palette) = self.palette.as_ref() else {
             return div().into_any_element();
         };
+        let presence = ui_motion::overlay_presence("palette", !palette.closing).sample(window, cx);
+        if !presence.should_render() {
+            return div().into_any_element();
+        }
         let items = self.palette_items(cx);
         let selected = palette.selected.min(items.len().saturating_sub(1));
         let title = match palette.kind {
             PaletteKind::QuickOpen => self.t("app.quick_open"),
             PaletteKind::Commands => self.t("app.command_palette"),
             PaletteKind::Search => self.t("app.search_workspace"),
+        };
+        let title_icon = match palette.kind {
+            PaletteKind::QuickOpen => IconName::Search,
+            PaletteKind::Commands => IconName::SquareTerminal,
+            PaletteKind::Search => IconName::Search,
         };
         let empty_message =
             if palette.kind == PaletteKind::Search && self.palette_query(cx).trim().is_empty() {
@@ -2399,7 +2660,7 @@ impl ScrollApp {
             .iter()
             .enumerate()
             .map(|(index, item)| {
-                let (label, secondary) = match item {
+                let (label, secondary, icon) = match item {
                     PaletteItem::File(path) => (
                         path.file_name()
                             .and_then(|name| name.to_str())
@@ -2409,8 +2670,13 @@ impl ScrollApp {
                             .as_ref()
                             .map(|workspace| workspace.relative(path))
                             .unwrap_or_default(),
+                        IconName::FileText,
                     ),
-                    PaletteItem::Command(command) => (self.command_label(*command), String::new()),
+                    PaletteItem::Command(command) => (
+                        self.command_label(*command),
+                        String::new(),
+                        IconName::SquareTerminal,
+                    ),
                     PaletteItem::SearchHit {
                         path,
                         line,
@@ -2423,23 +2689,55 @@ impl ScrollApp {
                                 .unwrap_or_default()
                         ),
                         String::new(),
+                        IconName::Search,
                     ),
                 };
                 let item = item.clone();
+                let selected_background = gpui_kit::base::motion::transition(
+                    (("palette-item", index), "selected"),
+                    if index == selected {
+                        colors.accent_soft
+                    } else {
+                        colors.accent_soft.opacity(0.0)
+                    },
+                    ui_motion::fast_transition(),
+                    window,
+                    cx,
+                );
                 div()
                     .id(("palette-item", index))
                     .px_3()
                     .py_2()
                     .rounded_md()
-                    .when(index == selected, |this| this.bg(colors.accent_soft))
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .bg(selected_background)
                     .hover(|style| style.bg(colors.accent_soft))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.activate_palette_item(item.clone(), cx)
                     }))
-                    .child(div().text_sm().child(label))
-                    .when(!secondary.is_empty(), |this| {
-                        this.child(div().text_xs().text_color(colors.muted).child(secondary))
-                    })
+                    .child(
+                        Icon::new(icon)
+                            .with_size(px(15.))
+                            .mt(px(1.))
+                            .text_color(colors.muted),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().truncate().child(label))
+                            .when(!secondary.is_empty(), |this| {
+                                this.child(
+                                    div()
+                                        .text_xs()
+                                        .truncate()
+                                        .text_color(colors.muted)
+                                        .child(secondary),
+                                )
+                            }),
+                    )
                     .into_any_element()
             })
             .collect();
@@ -2449,6 +2747,7 @@ impl ScrollApp {
             .inset_0()
             .id("palette-backdrop")
             .bg(rgba(0x00000066))
+            .opacity(presence.progress)
             .flex()
             .justify_center()
             .pt(px(92.))
@@ -2462,6 +2761,7 @@ impl ScrollApp {
                     .border_color(colors.border)
                     .shadow_lg()
                     .overflow_hidden()
+                    .mt(ui_motion::overlay_lift(presence.progress))
                     .child(
                         div()
                             .px_4()
@@ -2472,16 +2772,29 @@ impl ScrollApp {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(colors.muted)
-                                    .child(title),
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Icon::new(title_icon)
+                                            .with_size(px(14.))
+                                            .text_color(colors.muted),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(colors.muted)
+                                            .child(title),
+                                    ),
                             )
                             .child(
                                 Button::new("palette-close")
-                                    .label("×")
+                                    .icon(IconName::Close)
                                     .ghost()
                                     .compact()
+                                    .tooltip(self.t("app.close"))
+                                    .accessibility_label(self.t("app.close"))
                                     .on_click(cx.listener(|this, _, _, cx| this.close_palette(cx))),
                             ),
                     )
@@ -2526,9 +2839,14 @@ impl ScrollApp {
             .into_any_element()
     }
 
-    fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_settings(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = self.colors(cx);
         if !self.settings_open {
+            return div().into_any_element();
+        }
+        let presence =
+            ui_motion::overlay_presence("settings", !self.settings_closing).sample(window, cx);
+        if !presence.should_render() {
             return div().into_any_element();
         }
         let language_label = if self.locale == Locale::ZhCn {
@@ -2540,6 +2858,7 @@ impl ScrollApp {
             .absolute()
             .inset_0()
             .bg(rgba(0x00000066))
+            .opacity(presence.progress)
             .flex()
             .justify_center()
             .items_center()
@@ -2552,6 +2871,7 @@ impl ScrollApp {
                     .border_color(colors.border)
                     .shadow_lg()
                     .p_6()
+                    .mt(ui_motion::overlay_lift(presence.progress))
                     .child(
                         div()
                             .flex()
@@ -2566,12 +2886,13 @@ impl ScrollApp {
                             )
                             .child(
                                 Button::new("settings-close")
-                                    .label("×")
+                                    .icon(IconName::Close)
                                     .ghost()
                                     .small()
+                                    .tooltip(self.t("app.close"))
+                                    .accessibility_label(self.t("app.close"))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.settings_open = false;
-                                        cx.notify();
+                                        this.close_settings(cx);
                                     })),
                             ),
                     )
@@ -2641,8 +2962,9 @@ impl ScrollApp {
                         self.t("app.font_size"),
                         vec![
                             Button::new("font-minus")
-                                .label("−")
+                                .icon(IconName::Minus)
                                 .small()
+                                .accessibility_label(self.t("app.decrease"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.settings.font_size =
                                         (this.settings.font_size - 1.0).clamp(13.0, 24.0);
@@ -2656,8 +2978,9 @@ impl ScrollApp {
                                 .child(format!("{:.0}", self.settings.font_size))
                                 .into_any_element(),
                             Button::new("font-plus")
-                                .label("+")
+                                .icon(IconName::Plus)
                                 .small()
+                                .accessibility_label(self.t("app.increase"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.settings.font_size =
                                         (this.settings.font_size + 1.0).clamp(13.0, 24.0);
@@ -2672,8 +2995,9 @@ impl ScrollApp {
                         self.t("app.content_width"),
                         vec![
                             Button::new("width-minus")
-                                .label("−")
+                                .icon(IconName::Minus)
                                 .small()
+                                .accessibility_label(self.t("app.decrease"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.settings.content_width =
                                         (this.settings.content_width - 40.0).clamp(560.0, 1000.0);
@@ -2687,8 +3011,9 @@ impl ScrollApp {
                                 .child(format!("{:.0}px", self.settings.content_width))
                                 .into_any_element(),
                             Button::new("width-plus")
-                                .label("+")
+                                .icon(IconName::Plus)
                                 .small()
+                                .accessibility_label(self.t("app.increase"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.settings.content_width =
                                         (this.settings.content_width + 40.0).clamp(560.0, 1000.0);
@@ -2726,6 +3051,14 @@ impl ScrollApp {
         let Some(tab) = self.atom_editor.as_ref().map(|editor| editor.tab) else {
             return div().into_any_element();
         };
+        let closing = self
+            .atom_editor
+            .as_ref()
+            .is_some_and(|editor| editor.closing);
+        let presence = ui_motion::overlay_presence("atom-editor", !closing).sample(window, cx);
+        if !presence.should_render() {
+            return div().into_any_element();
+        }
         let kind = self
             .atom_editor
             .as_ref()
@@ -2773,6 +3106,7 @@ impl ScrollApp {
             .absolute()
             .inset_0()
             .bg(rgba(0x00000066))
+            .opacity(presence.progress)
             .flex()
             .justify_center()
             .items_center()
@@ -2784,11 +3118,23 @@ impl ScrollApp {
                     .border_1()
                     .border_color(colors.border)
                     .p_5()
+                    .mt(ui_motion::overlay_lift(presence.progress))
                     .child(
                         div()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Icon::new(IconName::SquareTerminal)
+                                    .with_size(px(18.))
+                                    .text_color(colors.accent),
+                            )
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(title),
+                            ),
                     )
                     .child(
                         div()
@@ -2838,8 +3184,7 @@ impl ScrollApp {
                                     .ghost()
                                     .small()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.atom_editor = None;
-                                        cx.notify();
+                                        this.close_atom_editor(cx);
                                     })),
                             )
                             .child(
@@ -2860,6 +3205,14 @@ impl ScrollApp {
         let Some(tab) = self.link_editor.as_ref().map(|editor| editor.tab) else {
             return div().into_any_element();
         };
+        let closing = self
+            .link_editor
+            .as_ref()
+            .is_some_and(|editor| editor.closing);
+        let presence = ui_motion::overlay_presence("link-editor", !closing).sample(window, cx);
+        if !presence.should_render() {
+            return div().into_any_element();
+        }
         let title = self.t("app.edit_link");
         let placeholder = self.t("app.link_placeholder");
         let apply = self.t("app.apply");
@@ -2898,6 +3251,7 @@ impl ScrollApp {
             .absolute()
             .inset_0()
             .bg(rgba(0x00000066))
+            .opacity(presence.progress)
             .flex()
             .justify_center()
             .items_center()
@@ -2909,11 +3263,23 @@ impl ScrollApp {
                     .border_1()
                     .border_color(colors.border)
                     .p_5()
+                    .mt(ui_motion::overlay_lift(presence.progress))
                     .child(
                         div()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Icon::new(IconName::Globe)
+                                    .with_size(px(18.))
+                                    .text_color(colors.accent),
+                            )
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(title),
+                            ),
                     )
                     .child(
                         div().mt_3().rounded_md().bg(colors.app_bg).p_2().child(
@@ -2953,8 +3319,7 @@ impl ScrollApp {
                                     .ghost()
                                     .small()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.link_editor = None;
-                                        cx.notify();
+                                        this.close_link_editor(cx);
                                     })),
                             )
                             .child(
@@ -2971,15 +3336,20 @@ impl ScrollApp {
             .into_any_element()
     }
 
-    fn render_conflict(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_conflict(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = self.colors(cx);
         if self.conflict_tab.is_none() {
+            return div().into_any_element();
+        }
+        let presence = ui_motion::overlay_presence("conflict", true).sample(window, cx);
+        if !presence.should_render() {
             return div().into_any_element();
         }
         div()
             .absolute()
             .inset_0()
             .bg(rgba(0x00000066))
+            .opacity(presence.progress)
             .flex()
             .justify_center()
             .items_center()
@@ -2991,11 +3361,23 @@ impl ScrollApp {
                     .border_1()
                     .border_color(colors.border)
                     .p_6()
+                    .mt(ui_motion::overlay_lift(presence.progress))
                     .child(
                         div()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(self.t("app.conflict")),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Icon::new(IconName::TriangleAlert)
+                                    .with_size(px(18.))
+                                    .text_color(colors.accent),
+                            )
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(self.t("app.conflict")),
+                            ),
                     )
                     .child(
                         div()
@@ -3032,9 +3414,13 @@ impl ScrollApp {
             .into_any_element()
     }
 
-    fn render_close_confirm(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_close_confirm(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = self.colors(cx);
         if self.pending_close.is_none() {
+            return div().into_any_element();
+        }
+        let presence = ui_motion::overlay_presence("close-confirm", true).sample(window, cx);
+        if !presence.should_render() {
             return div().into_any_element();
         }
         div()
@@ -3042,6 +3428,7 @@ impl ScrollApp {
             .inset_0()
             .id("close-confirm")
             .bg(rgba(0x00000066))
+            .opacity(presence.progress)
             .flex()
             .justify_center()
             .items_center()
@@ -3053,11 +3440,23 @@ impl ScrollApp {
                     .border_1()
                     .border_color(colors.border)
                     .p_6()
+                    .mt(ui_motion::overlay_lift(presence.progress))
                     .child(
                         div()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(self.t("app.close_confirm")),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Icon::new(IconName::CircleAlert)
+                                    .with_size(px(18.))
+                                    .text_color(colors.accent),
+                            )
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(self.t("app.close_confirm")),
+                            ),
                     )
                     .child(
                         div()
@@ -3113,13 +3512,50 @@ impl Render for ScrollApp {
             .unwrap_or_else(|| "Scroll".to_string());
         window.set_window_title(&window_title);
 
-        let sidebar = if self.sidebar_visible {
-            self.render_sidebar(cx)
+        let sidebar_progress = self
+            .sidebar_motion
+            .sample(
+                if self.sidebar_visible { 1.0 } else { 0.0 },
+                ui_motion::panel_transition(),
+                window,
+                cx,
+            )
+            .value;
+        let sidebar = if sidebar_progress > 0.001 {
+            div()
+                .w(px(248.0 * sidebar_progress))
+                .h_full()
+                .flex_shrink_0()
+                .overflow_hidden()
+                .opacity(0.7 + 0.3 * sidebar_progress)
+                .child(self.render_sidebar(window, cx))
+                .into_any_element()
         } else {
             div().into_any_element()
         };
-        let outline = if self.outline_visible && self.active_tab.is_some() {
-            self.render_outline(cx)
+        let outline_present = self.outline_visible && self.active_tab.is_some();
+        let outline_progress = if self.active_tab.is_none() {
+            self.outline_motion = Default::default();
+            0.0
+        } else {
+            self.outline_motion
+                .sample(
+                    if outline_present { 1.0 } else { 0.0 },
+                    ui_motion::panel_transition(),
+                    window,
+                    cx,
+                )
+                .value
+        };
+        let outline = if outline_progress > 0.001 {
+            div()
+                .w(px(248.0 * outline_progress))
+                .h_full()
+                .flex_shrink_0()
+                .overflow_hidden()
+                .opacity(0.7 + 0.3 * outline_progress)
+                .child(self.render_outline(cx))
+                .into_any_element()
         } else {
             div().into_any_element()
         };
@@ -3157,18 +3593,18 @@ impl Render for ScrollApp {
                             .flex()
                             .flex_col()
                             .child(self.render_topbar(cx))
-                            .child(self.render_tabs(cx))
+                            .child(self.render_tabs(window, cx))
                             .child(self.render_editor(window, cx))
                             .child(self.render_statusbar(cx)),
                     )
                     .child(outline),
             )
-            .child(self.render_palette(cx))
-            .child(self.render_settings(cx))
+            .child(self.render_palette(window, cx))
+            .child(self.render_settings(window, cx))
             .child(self.render_atom_editor(window, cx))
             .child(self.render_link_editor(window, cx))
-            .child(self.render_conflict(cx))
-            .child(self.render_close_confirm(cx))
+            .child(self.render_conflict(window, cx))
+            .child(self.render_close_confirm(window, cx))
     }
 }
 
@@ -3339,41 +3775,45 @@ fn relative_path(from: &Path, to: &Path) -> PathBuf {
 
 fn main() {
     let launch = std::env::args_os().nth(1).map(PathBuf::from);
-    gpui_kit::application().run(move |cx| {
-        gpui_kit::init(cx);
-        scroll_editor::init();
-        markdown_editor::init(cx);
-        bind_keys(cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds {
-                origin: point(px(120.), px(80.)),
-                size: size(px(1280.), px(840.)),
-            })),
-            window_min_size: Some(size(px(960.), px(640.))),
-            ..Default::default()
-        };
-        let (_, view) = gpui_kit::open_window(options, cx, |window, cx| {
-            let launch = launch.clone();
-            let view = cx.new(|cx| ScrollApp::new(window, cx, launch));
-            install_window_close_handler(window, cx, view.clone());
-            view
-        })
-        .expect("failed to open Scroll window");
-        view.update(cx, |app, cx| app.start_initial_load(cx));
-    });
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            scroll_editor::init();
+            markdown_editor::init(cx);
+            bind_keys(cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(px(120.), px(80.)),
+                    size: size(px(1280.), px(840.)),
+                })),
+                window_min_size: Some(size(px(960.), px(640.))),
+                ..Default::default()
+            };
+            let (_, view) = gpui_kit::open_window(options, cx, |window, cx| {
+                let launch = launch.clone();
+                let view = cx.new(|cx| ScrollApp::new(window, cx, launch));
+                install_window_close_handler(window, cx, view.clone());
+                view
+            })
+            .expect("failed to open Scroll window");
+            view.update(cx, |app, cx| app.start_initial_load(cx));
+        });
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        AtomKind, BlockPosition, BlockSelection, MAX_SEARCH_FILE_BYTES, PaletteItem, PendingClose,
-        ScrollApp, TabView, block_selection, install_window_close_handler, read_searchable,
-        relative_asset_path,
+        AtomKind, BlockPosition, BlockSelection, CommandId, MAX_SEARCH_FILE_BYTES, PaletteItem,
+        PaletteKind, PendingClose, ScrollApp, TabView, block_selection,
+        install_window_close_handler, read_searchable, relative_asset_path,
     };
     use ::gpui::{
         AppContext, ClipboardItem, Context, Image, ImageFormat, Modifiers, TestAppContext,
         VisualTestContext, Window, WindowHandle, px, size,
     };
+    use gpui_kit::AssetSource as _;
+    use gpui_kit::assets::IconNamed as _;
     use scroll_core::Locale;
     use std::path::{Path, PathBuf};
 
@@ -3452,6 +3892,51 @@ mod tests {
             })
             .unwrap();
         }
+    }
+
+    #[test]
+    fn bundled_ui_icons_resolve() {
+        let assets = gpui_kit::assets::Assets;
+        for icon in [
+            gpui_kit::component::IconName::Plus,
+            gpui_kit::component::IconName::RefreshCw,
+            gpui_kit::component::IconName::Settings,
+            gpui_kit::component::IconName::Close,
+            gpui_kit::component::IconName::FolderOpen,
+            gpui_kit::component::IconName::FolderClosed,
+            gpui_kit::component::IconName::FileText,
+            gpui_kit::component::IconName::ChevronRight,
+            gpui_kit::component::IconName::PanelLeftClose,
+            gpui_kit::component::IconName::PanelLeftOpen,
+            gpui_kit::component::IconName::PanelRightClose,
+            gpui_kit::component::IconName::PanelRightOpen,
+            gpui_kit::component::IconName::Search,
+            gpui_kit::component::IconName::SquareTerminal,
+            gpui_kit::component::IconName::Globe,
+            gpui_kit::component::IconName::Minus,
+            gpui_kit::component::IconName::TriangleAlert,
+            gpui_kit::component::IconName::CircleAlert,
+        ] {
+            let path = icon.path();
+            assert!(
+                assets.load(&path).unwrap().is_some(),
+                "missing bundled icon {}",
+                path
+            );
+        }
+    }
+
+    #[::gpui::test]
+    fn closing_palette_ignores_activation(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(cx);
+        fixture.update(cx, |app, window, cx| {
+            let sidebar_visible = app.sidebar_visible;
+            app.open_palette(PaletteKind::Commands, window, cx);
+            app.palette.as_mut().unwrap().closing = true;
+            app.activate_palette_item(PaletteItem::Command(CommandId::ToggleSidebar), cx);
+            assert_eq!(app.sidebar_visible, sidebar_visible);
+            assert!(app.palette.as_ref().is_some_and(|palette| palette.closing));
+        });
     }
 
     #[::gpui::test]
@@ -3545,6 +4030,41 @@ mod tests {
             assert_eq!(app.active_tab, Some(0));
             assert_eq!(app.active_tab().unwrap().doc.title(), "beta.md");
         });
+    }
+
+    #[::gpui::test]
+    fn closing_the_last_tab_with_its_button_clears_the_selection(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(cx);
+        let alpha = fixture.root.join("alpha.md");
+        fixture.update(cx, |app, _, cx| {
+            app.open_file(alpha, cx);
+        });
+
+        let mut visual = VisualTestContext::from_window(fixture.window.into(), cx);
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        fixture
+            .window
+            .update(&mut visual, |app, _, cx| {
+                app.save_tab(0, cx).unwrap();
+            })
+            .unwrap();
+        let bounds = visual
+            .debug_bounds("tab-close-0")
+            .expect("tab close button should be laid out");
+        visual.simulate_click(bounds.center(), Modifiers::default());
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+
+        fixture
+            .window
+            .update(&mut visual, |app, _, _| {
+                assert!(app.tabs.is_empty());
+                assert_eq!(app.active_tab, None);
+            })
+            .unwrap();
     }
 
     #[::gpui::test]
