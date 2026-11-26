@@ -6244,7 +6244,7 @@ dependencies = [
 
 [[package]]
 name = "scroll-app"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "dirs 6.0.0",
@@ -6264,7 +6264,7 @@ dependencies = [
 
 [[package]]
 name = "scroll-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "dirs 6.0.0",
@@ -6280,7 +6280,7 @@ dependencies = [
 
 [[package]]
 name = "scroll-editor"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "gpui-kit",
  "image",

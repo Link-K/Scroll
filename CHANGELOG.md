@@ -3,7 +3,7 @@
 All notable changes to Scroll are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## 0.3.1 - 2026-11-26
 
 ### Fixed
 
