@@ -67,9 +67,15 @@ The optional positional argument opens a Markdown file or a workspace folder.
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
+cargo fmt --manifest-path vendor/gpui-kit-markdown-editor/Cargo.toml -- --check
+cargo clippy --manifest-path vendor/gpui-kit-markdown-editor/Cargo.toml --all-targets --locked -- -D warnings
+cargo test --manifest-path vendor/gpui-kit-markdown-editor/Cargo.toml --locked
 cargo build --release --locked
 pwsh -File scripts/package.ps1 -Version 0.1.0
 ```
+
+The vendored editor is excluded from the workspace, so run its checks
+separately with the commands above.
 
 The PDF integration test exports a temporary document when a supported browser
 is available. In restricted CI or sandbox environments Chromium may be unable to

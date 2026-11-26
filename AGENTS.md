@@ -41,9 +41,15 @@ cargo run -p scroll-app
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
+cargo fmt --manifest-path vendor/gpui-kit-markdown-editor/Cargo.toml -- --check
+cargo clippy --manifest-path vendor/gpui-kit-markdown-editor/Cargo.toml --all-targets --locked -- -D warnings
+cargo test --manifest-path vendor/gpui-kit-markdown-editor/Cargo.toml --locked
 cargo build --release --locked
 pwsh -File scripts/package.ps1 -Version 0.1.0
 ```
+
+The vendored editor is excluded from the workspace, so run its format, Clippy,
+and test checks separately with the commands above.
 
 Run `cargo test -p scroll-core` for parser/export tests and
 `cargo test -p scroll-app` for GPUI window tests. The PDF integration test needs

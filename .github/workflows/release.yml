@@ -51,6 +51,15 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
+      - name: Vendor format
+        run: cargo fmt --manifest-path vendor/gpui-kit-markdown-editor/Cargo.toml -- --check
+
+      - name: Vendor Clippy
+        run: cargo clippy --manifest-path vendor/gpui-kit-markdown-editor/Cargo.toml --all-targets --locked -- -D warnings
+
+      - name: Vendor test
+        run: cargo test --manifest-path vendor/gpui-kit-markdown-editor/Cargo.toml --locked
+
       - name: Release build
         run: cargo build --release --locked
 
