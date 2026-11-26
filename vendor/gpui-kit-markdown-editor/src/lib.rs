@@ -52,6 +52,7 @@ mod element;
 mod frame;
 mod host;
 mod id;
+mod image_support;
 mod import;
 mod inline;
 mod input_rule;

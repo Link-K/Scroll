@@ -18,7 +18,8 @@ automatic updates.
 - Formula and diagram source popups from the rendered document.
 - Workspace tree with collapsible folders, quick open, and full-text search.
 - Search results jump to the matching block and briefly highlight it.
-- Outline navigation scrolls to headings without entering edit mode.
+- Outline navigation top-aligns headings without moving the selection or
+  entering edit mode.
 - External file changes reload clean documents and surface conflicts for dirty
   documents.
 - Safe close handling: save all, discard, or cancel when tabs have unsaved work.

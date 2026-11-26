@@ -1,14 +1,19 @@
 //! `BlockEditorState`: the entity around [`BlockEditorModel`] (design §6).
 
 use super::input_rule::RuleKind;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::{cell::RefCell, ops::Range, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    ops::Range,
+    rc::Rc,
+};
 
 use gpui::{
     App, AppContext, Bounds, ClipboardItem, Context, Entity, EntityInputHandler, EventEmitter,
     FocusHandle, Focusable, KeyBinding, Pixels, Point, SharedString, Subscription, UTF16Selection,
-    Window, actions,
+    Window, actions, px,
 };
 
 use super::{
@@ -17,6 +22,10 @@ use super::{
     editor::BlockEditorModel,
     frame::FrameLayout,
     id::BlockId,
+    image_support::{
+        EditorImageCache, ImageLayout, ImageStore, probe_dimensions, resolve_local_path,
+        supported_format,
+    },
     inline::{ATOM_LEN, InlineAtom},
     kind::BlockKind,
     marks::MarkKind,
@@ -430,8 +439,15 @@ pub struct BlockEditorState {
     /// Scroll container to keep the caret in view (see `set_scroll_handle`).
     pub(crate) scroll_handle: Option<gpui::ScrollHandle>,
     base_dir: Option<PathBuf>,
+    pub(crate) image_store: ImageStore,
+    pub(crate) image_cache: Entity<EditorImageCache>,
+    image_max_width: Pixels,
     /// The caret moved and should be scrolled into view after layout.
-    pub(crate) reveal: std::cell::Cell<bool>,
+    pub(crate) reveal: Cell<bool>,
+    /// A top-level block requested by scroll-only navigation.
+    pub(crate) reveal_block: Cell<Option<BlockId>>,
+    /// Layout passes spent aligning `reveal_block` after it was measured.
+    pub(crate) reveal_frames: Cell<u8>,
     marked: Option<Marked>,
     /// An IME composition opened an undo group that is not committed yet.
     composition_open: bool,
@@ -473,6 +489,8 @@ impl BlockEditorState {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         let blink_cursor = cx.new(|_| BlinkCursor::new());
+        let image_store = ImageStore::default();
+        let image_cache = cx.new(|_| EditorImageCache::new(image_store.clone()));
         // Focus and blink wiring as in `InputBaseState::new_in_mode` (§7.1).
         let subscriptions = vec![
             cx.observe(&blink_cursor, |_, _, cx| cx.notify()),
@@ -505,7 +523,12 @@ impl BlockEditorState {
             a11y_value: RefCell::default(),
             scroll_handle: Some(gpui::ScrollHandle::new()),
             base_dir: None,
+            image_store,
+            image_cache,
+            image_max_width: px(760.),
             reveal: Default::default(),
+            reveal_block: Default::default(),
+            reveal_frames: Default::default(),
             marked: None,
             composition_open: false,
             goal_x: None,
@@ -646,6 +669,7 @@ impl BlockEditorState {
     /// as written.
     pub fn set_base_dir(&mut self, base_dir: Option<PathBuf>) {
         self.base_dir = base_dir;
+        self.image_store.reset_probe();
     }
 
     pub fn base_dir(&self) -> Option<&Path> {
@@ -659,13 +683,37 @@ impl BlockEditorState {
         self
     }
 
+    /// Builder: maximum logical width used to reserve image layout space and
+    /// to choose a decoded texture size.
+    pub fn with_image_max_width(mut self, width: Pixels) -> Self {
+        self.image_max_width = width;
+        self.image_store.set_max_logical_width(width);
+        self
+    }
+
+    /// Update the host's content width. Image projections are rebuilt once
+    /// when the width changes.
+    pub fn set_image_max_width(&mut self, width: Pixels, cx: &mut Context<Self>) {
+        if self.image_max_width == width {
+            return;
+        }
+        self.image_max_width = width;
+        self.image_store.set_max_logical_width(width);
+        self.projection.invalidate();
+        cx.notify();
+    }
+
     /// Replace the content. No `Changed` event; clears history.
     pub fn set_source(&mut self, source: &str, cx: &mut Context<Self>) -> Result<(), SharedString> {
         self.model.set_source(source)?;
         self.marked = None;
         self.composition_open = false;
         self.pending_paste = None;
+        self.reveal_block.set(None);
+        self.reveal_frames.set(0);
         self.projection.invalidate();
+        self.image_store.reset_probe();
+        self.prefetch_images(cx);
         cx.notify();
         Ok(())
     }
@@ -741,8 +789,24 @@ impl BlockEditorState {
     }
     /// Reveal the current caret after viewport/layout changes without moving it.
     pub fn reveal_caret(&mut self, cx: &mut Context<Self>) {
+        self.reveal_block.set(None);
+        self.reveal_frames.set(0);
         self.reveal.set(true);
         cx.notify();
+    }
+
+    /// Scroll a top-level block to the top of the owner's viewport without
+    /// moving the selection, focus, caret, or undo history.
+    pub fn reveal_top_level(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+        let doc = &self.model.doc;
+        let Some(block) = doc.children(doc.root).get(index).copied() else {
+            return false;
+        };
+        self.reveal.set(false);
+        self.reveal_block.set(Some(block));
+        self.reveal_frames.set(0);
+        cx.notify();
+        true
     }
     /// Fence host callbacks on external owner changes without reparsing content.
     pub fn invalidate_captures(&mut self) {
@@ -907,15 +971,87 @@ impl BlockEditorState {
     }
 
     pub(crate) fn snapshot(&mut self) -> Rc<Snapshot> {
+        self.projection.set_image_layout(ImageLayout {
+            store: self.image_store.clone(),
+            base_dir: self.base_dir.clone(),
+            max_width: self.image_max_width,
+        });
         self.projection
             .set_placeholders(self.image_policy == super::ImagePolicy::Placeholder);
         self.projection.snapshot(&self.model.doc)
+    }
+
+    pub(crate) fn prefetch_images(&mut self, cx: &mut Context<Self>) {
+        if self.image_policy == super::ImagePolicy::Placeholder || !self.image_store.begin_probe() {
+            return;
+        }
+        let Some(base_dir) = self.base_dir.clone() else {
+            self.image_store.finish_probe(Vec::new());
+            return;
+        };
+        let mut seen = HashSet::new();
+        let mut paths = Vec::new();
+        for entry in self.model.doc.blocks.values() {
+            let BlockContent::Inline(inline) = &entry.content else {
+                continue;
+            };
+            for (_, _, atom) in inline.pieces() {
+                let Some(InlineAtom::Image(image)) = atom else {
+                    continue;
+                };
+                let Some(path) = resolve_local_path(&image.url, &base_dir) else {
+                    continue;
+                };
+                if supported_format(&path).is_some()
+                    && !self.image_store.has_dimensions_or_failure(&path)
+                    && seen.insert(path.clone())
+                {
+                    paths.push(path);
+                }
+            }
+        }
+        if paths.is_empty() {
+            self.image_store.finish_probe(Vec::new());
+            return;
+        }
+
+        let store = self.image_store.clone();
+        cx.spawn(async move |this, cx| {
+            let results = cx
+                .background_executor()
+                .spawn(async move {
+                    paths
+                        .into_iter()
+                        .map(|path| {
+                            let dimensions = probe_dimensions(&path);
+                            (path, dimensions)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let changed = store.finish_probe(results);
+            if changed {
+                this.update(cx, |state, cx| {
+                    state.projection.invalidate();
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
     }
 
     /// Blocks that are always laid out: the selection ends, the IME
     /// composition, and their ancestors.
     pub(crate) fn pinned_blocks(&self) -> Vec<BlockId> {
         let doc = &self.model.doc;
+        if let Some(block) = self.reveal_block.get() {
+            if doc.get(block).is_some() {
+                return doc.path(block);
+            }
+            self.reveal_block.set(None);
+            self.reveal_frames.set(0);
+        }
         let mut ids = match self.model.selection() {
             BlockSelection::Text { anchor, head } => vec![anchor.block, head.block],
             BlockSelection::Blocks { anchor, head } | BlockSelection::Cells { anchor, head } => {
@@ -975,6 +1111,8 @@ impl BlockEditorState {
     }
 
     fn selection_changed(&mut self, cx: &mut Context<Self>) {
+        self.reveal_block.set(None);
+        self.reveal_frames.set(0);
         self.reveal.set(true);
         self.pause_blink(cx);
         cx.emit(BlockEditorEvent::SelectionChanged);

@@ -7,6 +7,11 @@ application seams.
 - Pass Scroll's `MarkdownExtensions` into the editor so inline/block math and
   Mermaid render and round-trip.
 - Resolve document-relative image URLs with the owning tab's directory.
+- Add a scroll-only top-level reveal path that top-aligns a block without
+  changing the selection, focus, caret, or undo history.
+- Probe local raster image dimensions in the background, reserve their layout
+  before decode, and use a bounded, downsampled texture cache for jumps through
+  image-heavy documents.
 - Expose `AtomRef`/`AtomKind`, `atom_at_selection`, `replace_atom`,
   `remove_atom`, and `EditAtomRequested`.
 - Open the atom editor by double-clicking an inline atom or clicking the

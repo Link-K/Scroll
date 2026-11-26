@@ -1,4 +1,5 @@
 /target
+/vendor/gpui-kit-markdown-editor/target
 /dist
 /installer/Output
 *.log

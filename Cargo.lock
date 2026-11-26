@@ -2382,6 +2382,7 @@ name = "gpui-kit-markdown-editor"
 version = "0.3.1"
 dependencies = [
  "gpui-kit",
+ "image",
  "markdown",
  "unicode-segmentation",
 ]
@@ -6251,6 +6252,7 @@ dependencies = [
  "gpui-kit",
  "gpui-kit-markdown-editor",
  "gpui-pre",
+ "image",
  "notify",
  "open",
  "scroll-core",

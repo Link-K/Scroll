@@ -838,6 +838,155 @@ fn caret_is_scrolled_into_view(cx: &mut TestAppContext) {
     assert!(handle.offset().y < px(0.));
 }
 
+/// Scroll-only navigation pins its target, top-aligns it, and leaves the
+/// editing selection alone.
+#[gpui::test]
+fn reveal_top_level_scrolls_without_moving_selection(cx: &mut TestAppContext) {
+    cx.update(crate::init_for_tests);
+    let doc: String = (0..400).map(|i| format!("paragraph {i}\n\n")).collect();
+    let handle = gpui::ScrollHandle::new();
+    let scroll = handle.clone();
+    let (root, cx) = cx.add_window_view(move |window, cx| {
+        let editor = cx.new(|cx| {
+            let mut state = BlockEditorState::new(window, cx).with_source(&doc);
+            state.set_scroll_handle(scroll.clone());
+            state
+        });
+        Scrolled(editor, scroll)
+    });
+    let editor = root.read_with(cx, |root, _| root.0.clone());
+    cx.update(|window, cx| {
+        let focus = editor.read(cx).focus_handle.clone();
+        window.focus(&focus, cx);
+    });
+    draw(cx);
+    draw(cx);
+    caret_at(&editor, cx, 0, 0);
+    let (selection, target_leaf) = editor.read_with(cx, |editor, _| {
+        let target = editor
+            .model()
+            .document()
+            .root()
+            .children()
+            .nth(200)
+            .unwrap()
+            .id();
+        (editor.selection().clone(), target)
+    });
+
+    editor.update(cx, |editor, cx| {
+        assert!(editor.reveal_top_level(200, cx));
+    });
+    draw(cx);
+    let rendered = editor.read_with(cx, |editor, _| editor.cull.borrow().rendered);
+    assert!(rendered < 100, "reveal laid out {rendered} blocks");
+    for _ in 0..4 {
+        draw(cx);
+    }
+
+    let (target_top, view) = editor.read_with(cx, |editor, _| {
+        assert_eq!(editor.selection(), &selection);
+        assert!(editor.reveal_block.get().is_none());
+        (
+            editor
+                .frame
+                .borrow()
+                .leaf(target_leaf)
+                .expect("target laid out")
+                .bounds()
+                .top(),
+            handle.bounds(),
+        )
+    });
+    assert!(
+        target_top >= view.top() - px(1.) && target_top <= view.top() + px(40.),
+        "target {target_top:?} not top-aligned in {view:?}"
+    );
+    assert!(handle.offset().y < px(0.));
+}
+
+/// Local image dimensions are probed once and applied to the projection
+/// before the decoded texture arrives, so image-heavy jumps have a stable
+/// document height.
+#[gpui::test]
+fn local_image_dimensions_are_reserved_before_decode(cx: &mut TestAppContext) {
+    cx.update(crate::init_for_tests);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("photo.png");
+    image::RgbaImage::from_pixel(400, 200, image::Rgba([0, 0, 0, 255]))
+        .save(&path)
+        .unwrap();
+    let base_dir = directory.path().to_path_buf();
+    let (root, cx) = cx.add_window_view(move |window, cx| {
+        Root(cx.new(|cx| {
+            BlockEditorState::new(window, cx)
+                .with_base_dir(base_dir)
+                .with_image_max_width(px(300.))
+                .with_source("![photo](photo.png)")
+        }))
+    });
+    let editor = root.read_with(cx, |root, _| root.0.clone());
+    draw(cx);
+    cx.run_until_parked();
+    draw(cx);
+    draw(cx);
+
+    editor.update(cx, |editor, _| {
+        let snapshot = editor.snapshot();
+        let gpui_kit::base::text::editor_host::BlockNode::Paragraph(paragraph) =
+            &snapshot.blocks[0].nodes[0]
+        else {
+            panic!("expected image paragraph");
+        };
+        let image = paragraph.children()[0].as_image().expect("image node");
+        assert_eq!(image.width, Some(px(300.).into()));
+        assert_eq!(image.height, Some(px(150.).into()));
+    });
+}
+
+/// A long top-level list is culled in item chunks, so its own block id must
+/// map to the first chunk for scroll-only navigation and pinned layout.
+#[gpui::test]
+fn reveal_top_level_can_target_a_long_list(cx: &mut TestAppContext) {
+    cx.update(crate::init_for_tests);
+    let mut doc: String = (0..120).map(|i| format!("paragraph {i}\n\n")).collect();
+    for i in 0..1000 {
+        doc.push_str(&format!("{}. item {i}\n", i + 1));
+    }
+    let handle = gpui::ScrollHandle::new();
+    let scroll = handle.clone();
+    let (root, cx) = cx.add_window_view(move |window, cx| {
+        let editor = cx.new(|cx| {
+            let mut state = BlockEditorState::new(window, cx).with_source(&doc);
+            state.set_scroll_handle(scroll.clone());
+            state
+        });
+        Scrolled(editor, scroll)
+    });
+    let editor = root.read_with(cx, |root, _| root.0.clone());
+    draw(cx);
+    draw(cx);
+    let list_index = editor.read_with(cx, |editor, _| {
+        editor
+            .model()
+            .document()
+            .root()
+            .children()
+            .position(|block| matches!(block.kind(), BlockKind::List { .. }))
+            .unwrap()
+    });
+    editor.update(cx, |editor, cx| {
+        assert!(editor.reveal_top_level(list_index, cx));
+    });
+    for _ in 0..4 {
+        draw(cx);
+    }
+    editor.update(cx, |editor, _| {
+        assert!(editor.reveal_block.get().is_none());
+    });
+    assert!(handle.offset().y < px(0.));
+}
+
 /// Phase 5 element-state reuse: a block culled while scrolled away keeps
 /// its projected node and its shaped text, so scrolling back reshapes
 /// nothing and rebuilds no node.

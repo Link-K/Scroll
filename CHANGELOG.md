@@ -18,6 +18,9 @@ All notable changes to Scroll are documented here. The project follows
 
 - Clicking a tab's close button no longer exits the app when the click bubbles
   to the tab row and selects the removed tab.
+- Outline navigation in image-heavy documents now scrolls without moving the
+  caret, reserves local image dimensions before decode, and uses a bounded,
+  downsampled texture cache so long jumps do not repeatedly reflow the page.
 
 ## 0.2.0 - 2026-11-22
 

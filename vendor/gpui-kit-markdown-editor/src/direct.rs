@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use super::{
     document::{AtomData, BlockContent, EditorDocument},
     id::BlockId,
+    image_support::ImageLayout,
     inline::{InlineAtom, InlineText},
     kind::BlockKindData,
 };
@@ -17,14 +18,24 @@ use gpui_kit::base::text::editor_host::{
 };
 
 /// A paragraph holding `inline`, keyed by `id`.
-pub(crate) fn paragraph(inline: &InlineText, id: BlockId, placeholders: bool) -> Paragraph {
+pub(crate) fn paragraph(
+    inline: &InlineText,
+    id: BlockId,
+    placeholders: bool,
+    image_layout: Option<&ImageLayout>,
+) -> Paragraph {
     let mut paragraph = Paragraph::default();
     for (range, mark, atom) in inline.pieces() {
         match atom {
             Some(InlineAtom::Image(image)) if placeholders => {
                 paragraph.push(image_placeholder(image).marks(vec![(0..1, mark.clone())]))
             }
-            Some(InlineAtom::Image(image)) => paragraph.push(InlineNode::image(image.clone())),
+            Some(InlineAtom::Image(image)) => {
+                let image = image_layout
+                    .map(|layout| layout.sized_image(image))
+                    .unwrap_or_else(|| image.clone());
+                paragraph.push(InlineNode::image(image));
+            }
             Some(InlineAtom::Custom(node)) => {
                 let node = InlineNode::custom(node.clone());
                 let len = node.text().len();
@@ -73,6 +84,7 @@ pub(crate) struct NodeCache {
     /// Present image atoms as text placeholders: nothing is resolved,
     /// decoded or loaded (`ImagePolicy::Placeholder`).
     pub(crate) placeholders: bool,
+    pub(crate) image_layout: ImageLayout,
     nodes: HashMap<BlockId, (u64, BlockNode)>,
     rows: HashMap<BlockId, (u64, Vec<Paragraph>)>,
     /// Nodes and rows built (not reused), for the perf tests (D9).
@@ -118,8 +130,15 @@ impl NodeCache {
                     .children(id)
                     .iter()
                     .map(|cell| match doc.inline(*cell) {
-                        Some(inline) => paragraph(inline, *cell, self.placeholders),
-                        None => paragraph(&InlineText::new(), *cell, self.placeholders),
+                        Some(inline) => {
+                            paragraph(inline, *cell, self.placeholders, Some(&self.image_layout))
+                        }
+                        None => paragraph(
+                            &InlineText::new(),
+                            *cell,
+                            self.placeholders,
+                            Some(&self.image_layout),
+                        ),
                     })
                     .collect();
                 self.rows.insert(id, (revision, row.clone()));
@@ -137,8 +156,15 @@ impl NodeCache {
                 .collect()
         };
         let inline = || match &entry.content {
-            BlockContent::Inline(inline) => paragraph(inline, id, self.placeholders),
-            _ => paragraph(&InlineText::new(), id, self.placeholders),
+            BlockContent::Inline(inline) => {
+                paragraph(inline, id, self.placeholders, Some(&self.image_layout))
+            }
+            _ => paragraph(
+                &InlineText::new(),
+                id,
+                self.placeholders,
+                Some(&self.image_layout),
+            ),
         };
         Some(match &entry.kind {
             BlockKindData::Root => BlockNode::Root {

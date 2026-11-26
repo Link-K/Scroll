@@ -107,45 +107,56 @@ impl RenderOnce for BlockEditor {
                         .is_some_and(|caret| handle.bounds().contains(&caret.center()))
                 })
         };
-        let (focus, snapshot, backgrounds, extensions, keep, list_items) =
-            self.state.update(cx, |state, _| {
-                let snapshot = state.snapshot();
-                let mut backgrounds: HashMap<u64, Vec<(Range<usize>, Hsla)>> = HashMap::new();
-                for (block, range) in state.selection_ranges() {
-                    // Atoms paint whole (O(1) lookup, not a scan of the leaves).
-                    let range = match state.model.doc.get(block).map(|e| &e.content) {
-                        Some(super::document::BlockContent::Atom(_)) => {
-                            0..state.model.doc.leaf_len(block).unwrap_or(range.end)
-                        }
-                        _ => range,
-                    };
-                    backgrounds
-                        .entry(block.as_u64())
-                        .or_default()
-                        .push((range, style.selection()));
-                }
-                (
-                    state.focus_handle.clone(),
-                    snapshot,
-                    backgrounds,
-                    state.model.doc.extensions.clone(),
-                    state.pinned_blocks(),
-                    // Only needed to rebuild the cached cull units.
-                    (!state.cull.borrow().index.is_current(state.model.revision())).then(|| {
-                        let doc = &state.model.doc;
-                        doc.children(doc.root)
-                            .iter()
-                            .filter(|id| {
-                                matches!(
-                                    doc.kind(**id),
-                                    Some(super::kind::BlockKindData::List { .. })
-                                ) && doc.children(**id).len() > LIST_CHUNK
-                            })
-                            .map(|id| (*id, Rc::<[BlockId]>::from(doc.children(*id))))
-                            .collect::<HashMap<_, _>>()
-                    }),
-                )
-            });
+        let (
+            focus,
+            snapshot,
+            backgrounds,
+            extensions,
+            keep,
+            list_items,
+            reveal_block,
+            reveal_frames,
+        ) = self.state.update(cx, |state, cx| {
+            state.prefetch_images(cx);
+            let snapshot = state.snapshot();
+            let mut backgrounds: HashMap<u64, Vec<(Range<usize>, Hsla)>> = HashMap::new();
+            for (block, range) in state.selection_ranges() {
+                // Atoms paint whole (O(1) lookup, not a scan of the leaves).
+                let range = match state.model.doc.get(block).map(|e| &e.content) {
+                    Some(super::document::BlockContent::Atom(_)) => {
+                        0..state.model.doc.leaf_len(block).unwrap_or(range.end)
+                    }
+                    _ => range,
+                };
+                backgrounds
+                    .entry(block.as_u64())
+                    .or_default()
+                    .push((range, style.selection()));
+            }
+            (
+                state.focus_handle.clone(),
+                snapshot,
+                backgrounds,
+                state.model.doc.extensions.clone(),
+                state.pinned_blocks(),
+                // Only needed to rebuild the cached cull units.
+                (!state.cull.borrow().index.is_current(state.model.revision())).then(|| {
+                    let doc = &state.model.doc;
+                    doc.children(doc.root)
+                        .iter()
+                        .filter(|id| {
+                            matches!(
+                                doc.kind(**id),
+                                Some(super::kind::BlockKindData::List { .. })
+                            ) && doc.children(**id).len() > LIST_CHUNK
+                        })
+                        .map(|id| (*id, Rc::<[BlockId]>::from(doc.children(*id))))
+                        .collect::<HashMap<_, _>>()
+                }),
+                state.reveal_block.get(),
+                state.reveal_frames.get(),
+            )
+        });
 
         // Match the native root's effective inherited/instance typography
         // before deriving body-relative node metrics and culling geometry.
@@ -222,6 +233,16 @@ impl RenderOnce for BlockEditor {
                     }),
                     &cull_state.heights,
                 );
+                // A whole top-level list is pinned by its own id, while its
+                // first cull unit is keyed by the first item. Map the list to
+                // that unit so scroll-only navigation can target any block.
+                for (list, items) in &list_items {
+                    if let Some(first) = items.first()
+                        && let Some(unit) = cull_state.index.unit_of.get(first).copied()
+                    {
+                        cull_state.index.unit_of.insert(*list, unit);
+                    }
+                }
                 cull_state.units = units;
                 cull_state.node_count = nodes.len();
             }
@@ -230,12 +251,20 @@ impl RenderOnce for BlockEditor {
             let index = &cull_state.index;
             let n = units.len();
             // Units to lay out: the visible range (binary search over the
-            // prefix sums) plus pinned units (selection ends, IME).
-            let (first, last) = match window_span {
-                None => (0, n),
-                Some((top, bottom)) => {
-                    let first = index.find(top.max(px(0.))).min(n);
-                    (first, (index.find(bottom) + 1).min(n).max(first))
+            // prefix sums) plus pinned units (selection ends, IME, or the
+            // target of a scroll-only reveal). A reveal's first frame lays
+            // out only the target so a long jump never builds the viewport
+            // it is leaving.
+            let reveal_only = reveal_block.is_some() && reveal_frames < 2;
+            let (first, last) = if reveal_only {
+                (0, 0)
+            } else {
+                match window_span {
+                    None => (0, n),
+                    Some((top, bottom)) => {
+                        let first = index.find(top.max(px(0.))).min(n);
+                        (first, (index.find(bottom) + 1).min(n).max(first))
+                    }
                 }
             };
             let mut wanted: Vec<usize> = keep
@@ -371,7 +400,9 @@ impl RenderOnce for BlockEditor {
         let mut root_style = Style::default();
         root_style.refine(&self.style);
         let s = &self.state;
+        let image_cache = self.state.read(cx).image_cache.clone();
         div()
+            .image_cache(image_cache)
             .id("block-editor")
             // D8: one multi-line text input over the document; the value is
             // built only while accessibility is active (cached per revision).
@@ -545,6 +576,70 @@ impl EditorRoot {
         handle.set_offset(offset);
         window.refresh();
     }
+
+    /// Top-align a scroll-only reveal after its block has been laid out.
+    /// Culling pins the target during the reveal, so the first pass measures
+    /// exactly that block even when it is far outside the current viewport.
+    fn reveal_target(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+        let state = self.state.read(cx);
+        let Some(target) = state.reveal_block.get() else {
+            return;
+        };
+        let Some(handle) = state.scroll_handle.clone() else {
+            state.reveal_block.set(None);
+            state.reveal_frames.set(0);
+            return;
+        };
+        let target_bounds = {
+            let cull = state.cull.borrow();
+            let target_unit = cull.index.unit_of.get(&target).copied();
+            cull.measured
+                .iter()
+                .find(|(id, unit, _, _)| {
+                    *id == target || target_unit.is_some_and(|target| target == *unit)
+                })
+                .map(|(_, _, top, bottom)| {
+                    Bounds::new(point(px(0.), *top), size(px(0.), *bottom - *top))
+                })
+        };
+        let Some(target_bounds) = target_bounds else {
+            let frames = state.reveal_frames.get().saturating_add(1);
+            state.reveal_frames.set(frames);
+            if frames >= 3 {
+                state.reveal_block.set(None);
+                state.reveal_frames.set(0);
+            }
+            return;
+        };
+
+        let padding = self
+            .padding
+            .to_pixels(bounds.size.map(Into::into), window.rem_size());
+        let mut view = handle.bounds();
+        view.origin.y += padding.top;
+        view.size.height = (view.size.height - padding.top - padding.bottom).max(Pixels::ZERO);
+        let desired_top = view.top() + px(12.);
+        let mut offset = handle.offset();
+        let delta = desired_top - target_bounds.top();
+        if delta.abs() > px(0.5) {
+            offset.y += delta;
+            handle.set_offset(offset);
+        }
+
+        let frames = state.reveal_frames.get().saturating_add(1);
+        state.reveal_frames.set(frames);
+        if frames >= 3 {
+            state.reveal_block.set(None);
+            state.reveal_frames.set(0);
+        }
+        window.refresh();
+        if state.reveal_block.get().is_some() {
+            let state = self.state.clone();
+            window.on_next_frame(move |_, cx| {
+                state.update(cx, |_, cx| cx.notify());
+            });
+        }
+    }
 }
 
 impl Element for EditorRoot {
@@ -630,6 +725,7 @@ impl Element for EditorRoot {
                 }
             } else {
                 self.reveal_caret(bounds, window, cx);
+                self.reveal_target(bounds, window, cx);
             }
             if geometry_changed || cull.borrow_mut().finish_frame(content, mask) {
                 // Geometry changed or scrolling left the laid-out span.

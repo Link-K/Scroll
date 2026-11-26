@@ -14,6 +14,7 @@ use super::{
     direct::NodeCache,
     document::{BlockContent, EditorDocument},
     id::BlockId,
+    image_support::ImageLayout,
     kind::BlockKindData,
 };
 use gpui_kit::base::text::editor_host::BlockNode;
@@ -50,16 +51,31 @@ pub(crate) struct ProjectionCache {
     snapshot: Rc<Snapshot>,
     by_id: HashMap<BlockId, Rc<ProjectedBlock>>,
     pub(crate) nodes: NodeCache,
+    image_layout: ImageLayout,
+    image_generation: u64,
     /// `cfg(test)`-checked perf counter (D9): snapshot rebuilds.
     pub(crate) rebuilds: usize,
 }
 
 impl ProjectionCache {
+    pub(crate) fn set_image_layout(&mut self, image_layout: ImageLayout) {
+        let generation = image_layout.store.generation();
+        let changed = self.image_layout.base_dir != image_layout.base_dir
+            || self.image_layout.max_width != image_layout.max_width
+            || self.image_generation != generation;
+        self.image_layout = image_layout.clone();
+        self.image_generation = generation;
+        if changed {
+            self.invalidate();
+        }
+    }
+
     pub(crate) fn snapshot(&mut self, doc: &EditorDocument) -> Rc<Snapshot> {
         if self.revision == Some(doc.revision) {
             return self.snapshot.clone();
         }
         self.rebuilds += 1;
+        self.nodes.image_layout = self.image_layout.clone();
         let top = doc.children(doc.root);
         let mut blocks = Vec::with_capacity(top.len());
         let mut by_id = HashMap::with_capacity(top.len());

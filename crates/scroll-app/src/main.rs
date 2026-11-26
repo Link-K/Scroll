@@ -1148,9 +1148,13 @@ impl ScrollApp {
 
     fn refresh_editor_styles(&mut self, cx: &mut Context<Self>) {
         let style = self.editor_style(cx);
+        let image_max_width = px(self.settings.content_width);
         for tab in &mut self.tabs {
             if let Some(editor) = tab.editor.as_ref() {
-                editor.update(cx, |state, cx| state.set_editor_style(style.clone(), cx));
+                editor.update(cx, |state, cx| {
+                    state.set_editor_style(style.clone(), cx);
+                    state.set_image_max_width(image_max_width, cx);
+                });
             }
         }
     }
@@ -1183,6 +1187,7 @@ impl ScrollApp {
                 .with_extensions(extensions)
                 .with_base_dir(base_dir)
                 .with_source(&source)
+                .with_image_max_width(px(self.settings.content_width))
                 .with_clipboard_policy(ClipboardPolicy::Host);
             state.set_scroll_handle(scroll);
             state
@@ -1390,14 +1395,20 @@ impl ScrollApp {
             return;
         }
         self.pending_reveal = None;
-        let selection = {
-            let state = editor.read(cx);
-            block_selection(state.model(), block, select)
-        };
-        if let Some(selection) = selection {
+        if select {
+            let selection = {
+                let state = editor.read(cx);
+                block_selection(state.model(), block, select)
+            };
+            if let Some(selection) = selection {
+                editor.update(cx, |state, cx| {
+                    let _ = state.set_selection(selection, cx);
+                    state.reveal_caret(cx);
+                });
+            }
+        } else {
             editor.update(cx, |state, cx| {
-                let _ = state.set_selection(selection, cx);
-                state.reveal_caret(cx);
+                let _ = state.reveal_top_level(block, cx);
             });
         }
     }
@@ -3002,6 +3013,7 @@ impl ScrollApp {
                                     this.settings.content_width =
                                         (this.settings.content_width - 40.0).clamp(560.0, 1000.0);
                                     this.persist_settings();
+                                    this.refresh_editor_styles(cx);
                                     cx.notify();
                                 }))
                                 .into_any_element(),
@@ -3018,6 +3030,7 @@ impl ScrollApp {
                                     this.settings.content_width =
                                         (this.settings.content_width + 40.0).clamp(560.0, 1000.0);
                                     this.persist_settings();
+                                    this.refresh_editor_styles(cx);
                                     cx.notify();
                                 }))
                                 .into_any_element(),
@@ -3805,8 +3818,8 @@ fn main() {
 mod tests {
     use super::{
         AtomKind, BlockPosition, BlockSelection, CommandId, MAX_SEARCH_FILE_BYTES, PaletteItem,
-        PaletteKind, PendingClose, ScrollApp, TabView, block_selection,
-        install_window_close_handler, read_searchable, relative_asset_path,
+        PaletteKind, PendingClose, ScrollApp, TabView, install_window_close_handler,
+        read_searchable, relative_asset_path,
     };
     use ::gpui::{
         AppContext, ClipboardItem, Context, Image, ImageFormat, Modifiers, TestAppContext,
@@ -4148,22 +4161,31 @@ mod tests {
     }
 
     #[::gpui::test]
-    fn outline_reveal_moves_the_caret_to_the_heading(cx: &mut TestAppContext) {
+    fn outline_reveal_keeps_the_caret_in_place(cx: &mut TestAppContext) {
         let fixture = Fixture::new(cx);
         let path = fixture.root.join("long.md");
-        fixture.update(cx, |app, _, cx| {
+        let last = fixture.update(cx, |app, _, cx| {
             app.open_file(path, cx);
-            let last = app.tabs[0].doc.blocks.len() - 1;
+            app.tabs[0].doc.blocks.len() - 1
+        });
+        fixture.render(cx);
+        let (selection, scroll) = fixture.update(cx, |app, _, cx| {
+            let editor = app.tabs[0].editor.as_ref().unwrap().read(cx);
+            (editor.selection().clone(), app.tabs[0].scroll.offset().y)
+        });
+        fixture.update(cx, |app, _, cx| {
             app.reveal_block(last, false, cx);
             assert_eq!(app.pending_reveal, Some((0, last, false)));
         });
-        fixture.render(cx);
-        fixture.render(cx);
+        for _ in 0..4 {
+            fixture.render(cx);
+        }
         fixture.update(cx, |app, _, cx| {
             assert!(app.pending_reveal.is_none());
             assert!(app.tabs[0].editor.is_some());
             let editor = app.tabs[0].editor.as_ref().unwrap().read(cx);
-            assert!(editor.selection().is_collapsed());
+            assert_eq!(editor.selection(), &selection);
+            assert!(app.tabs[0].scroll.offset().y < scroll);
         });
     }
 
@@ -4190,24 +4212,104 @@ mod tests {
             });
         };
         draw(&mut visual);
+        draw(&mut visual);
+        let (before, selection) = fixture
+            .window
+            .update(&mut visual, |app, _, cx| {
+                (
+                    app.tabs[0].scroll.offset().y,
+                    app.tabs[0]
+                        .editor
+                        .as_ref()
+                        .unwrap()
+                        .read(cx)
+                        .selection()
+                        .clone(),
+                )
+            })
+            .unwrap();
         let bounds = visual
             .debug_bounds("outline-item-41")
             .expect("outline item should be laid out");
         visual.simulate_click(bounds.center(), Modifiers::default());
-        draw(&mut visual);
+        for _ in 0..4 {
+            draw(&mut visual);
+        }
 
         fixture
             .window
             .update(&mut visual, |app, _, cx| {
                 assert!(app.pending_reveal.is_none());
                 let editor = app.tabs[0].editor.as_ref().unwrap().clone();
-                let expected = {
-                    let state = editor.read(cx);
-                    block_selection(state.model(), end_index, false)
-                };
-                assert_eq!(editor.read(cx).selection().clone(), expected.unwrap());
+                assert_eq!(editor.read(cx).selection().clone(), selection);
+                assert!(app.tabs[0].scroll.offset().y < before);
             })
             .unwrap();
+    }
+
+    #[::gpui::test]
+    fn outline_jump_stays_scroll_only_in_an_image_heavy_note(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(cx);
+        std::fs::create_dir_all(fixture.root.join("images")).unwrap();
+        for index in 0..24 {
+            image::RgbaImage::from_pixel(400, 200, image::Rgba([32, 64, 96, 255]))
+                .save(
+                    fixture
+                        .root
+                        .join("images")
+                        .join(format!("photo-{index}.png")),
+                )
+                .unwrap();
+        }
+        let mut note = String::from("# Start\n\nIntro.\n\n");
+        for index in 0..24 {
+            if index % 6 == 0 {
+                note.push_str(&format!("## Section {index}\n\n"));
+            }
+            note.push_str(&format!(
+                "![photo](images/photo-{index}.png)\n\nParagraph {index}.\n\n"
+            ));
+        }
+        note.push_str("## End\n\nFinal paragraph.\n");
+        let path = fixture.root.join("image-heavy.md");
+        std::fs::write(&path, note).unwrap();
+
+        let end_index = fixture.update(cx, |app, _, cx| {
+            app.open_file(path, cx);
+            app.tabs[0]
+                .doc
+                .outline()
+                .into_iter()
+                .find(|(_, title, _)| title == "End")
+                .map(|(_, _, index)| index)
+                .unwrap()
+        });
+        fixture.render(cx);
+        let (before, selection) = fixture.update(cx, |app, _, cx| {
+            (
+                app.tabs[0].scroll.offset().y,
+                app.tabs[0]
+                    .editor
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .selection()
+                    .clone(),
+            )
+        });
+        fixture.update(cx, |app, _, cx| {
+            app.reveal_block(end_index, false, cx);
+        });
+        for _ in 0..4 {
+            fixture.render(cx);
+        }
+
+        fixture.update(cx, |app, _, cx| {
+            assert!(app.pending_reveal.is_none());
+            let editor = app.tabs[0].editor.as_ref().unwrap().read(cx);
+            assert_eq!(editor.selection(), &selection);
+            assert!(app.tabs[0].scroll.offset().y < before);
+        });
     }
 
     #[::gpui::test]
