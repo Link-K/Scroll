@@ -3,6 +3,13 @@
 All notable changes to Scroll are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Fixed
+
+- The Windows executable now exposes its file and product version in Explorer
+  and shell properties.
+
 ## 0.3.0 - 2026-11-26
 
 ### Added
