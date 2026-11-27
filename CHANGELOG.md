@@ -3,6 +3,19 @@
 All notable changes to Scroll are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## 0.4.0 - 2026-11-27
+
+### Added
+
+- Editor change and selection events now carry `ChangeSummary` and
+  `SelectionSummary` payloads for host integrations.
+- Accessibility and IME text ranges now cover the full document and map back
+  to block positions.
+
+### Removed
+
+- Removed the unused `BlockKind::Image` variant from the vendored editor.
+
 ## 0.3.1 - 2026-11-26
 
 ### Fixed
