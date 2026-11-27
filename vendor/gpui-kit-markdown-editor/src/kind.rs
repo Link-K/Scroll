@@ -11,25 +11,16 @@ pub enum BlockKind {
     // containers
     Root,
     Blockquote,
-    List {
-        ordered: bool,
-    },
-    ListItem {
-        checked: Option<bool>,
-    },
+    List { ordered: bool },
+    ListItem { checked: Option<bool> },
     Table,
     TableRow,
     TableCell,
     // text-bearing leaves
     Paragraph,
-    Heading {
-        level: u8,
-    },
+    Heading { level: u8 },
     CodeBlock,
     // atomic leaves
-    /// Reserved: on main, images are inline nodes inside a paragraph, so the
-    /// spike stores them as inline atoms and never creates this kind.
-    Image,
     HorizontalRule,
     Break,
     Custom,

@@ -91,7 +91,7 @@ impl BlockEditorStory {
                     this.revision = *revision;
                     this.refresh_markdown(cx);
                 }
-                BlockEditorEvent::SelectionChanged => {}
+                BlockEditorEvent::SelectionChanged { .. } => {}
                 BlockEditorEvent::EditLinkRequested { url } => {
                     this.pending_link = Some(url.clone().unwrap_or_default());
                     cx.notify();
@@ -558,9 +558,14 @@ mod tests {
         caret_in_leaf(&story, cx, 3, 0); // "2"
         settle(cx);
         let editor = story.read_with(cx, |story, _| story.editor.clone());
+        let range = cx.update(|window, cx| {
+            editor.update(cx, |e, cx| {
+                e.selected_text_range(false, window, cx).unwrap().range
+            })
+        });
         let cell = cx.update(|window, cx| {
             editor.update(cx, |e, cx| {
-                e.bounds_for_range(0..0, Default::default(), window, cx)
+                e.bounds_for_range(range, Default::default(), window, cx)
                     .unwrap()
             })
         });

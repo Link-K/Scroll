@@ -237,7 +237,9 @@ mod tests {
     fn caret(editor: &Entity<BlockEditorState>, cx: &mut VisualTestContext) -> Bounds<Pixels> {
         cx.update(|window, cx| {
             editor.update(cx, |state, cx| {
-                let offset = state.model().caret().unwrap().offset;
+                let position = state.model().caret().unwrap();
+                let document = crate::a11y::AccessibleDocument::new(&state.model.doc);
+                let offset = document.offset_of(position).unwrap();
                 state
                     .bounds_for_range(offset..offset, Bounds::default(), window, cx)
                     .expect("the selected leaf is laid out")

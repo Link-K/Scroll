@@ -177,13 +177,13 @@ step (separate from plain Backspace/Delete); a line delete is its own.
   tightness can change once on the first save, after which output is stable.
 - A `BlockEditor` is as tall as its text. Give it `min_h_full()` (and padding
   on the editor, not an outer wrapper) if the whole area should be clickable.
-- Accessibility exposes the document as one multi-line text input plus a node
-  per laid-out top-level block; nested items, table cells and inline roles are
-  not exposed, and screen-reader behaviour is unverified.
+- Accessibility exposes the document as one multi-line text input with
+  full-document text ranges, plus a node per laid-out top-level block; nested
+  items, table cells and inline roles are not exposed, and screen-reader
+  behaviour is still unverified.
 - Culling covers top-level blocks and long top-level lists; nested long lists
   and long tables are laid out in full.
-- No `source_offset` mapping, no pluggable input-rule registry, and events
-  carry no change summaries yet.
+- No `source_offset` mapping and no pluggable input-rule registry.
 
 ## Build and run
 

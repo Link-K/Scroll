@@ -17,9 +17,11 @@ use gpui::{
 };
 
 use super::{
+    a11y::AccessibleDocument,
     command::{CommandError, EditorCommand},
     document::{AtomData, BlockContent},
     editor::BlockEditorModel,
+    event::{ChangeSummary, SelectionSummary},
     frame::FrameLayout,
     id::BlockId,
     image_support::{
@@ -291,8 +293,11 @@ pub enum BlockEditorEvent {
     Changed {
         revision: u64,
         origin: EditOrigin,
+        summary: ChangeSummary,
     },
-    SelectionChanged,
+    SelectionChanged {
+        summary: SelectionSummary,
+    },
     /// Cmd/Ctrl+K: the host should show its link popover (D14) for the
     /// selection or the link at the caret, then call
     /// [`BlockEditorState::set_link`]. `url` is the current link, if any.
@@ -435,7 +440,7 @@ pub struct BlockEditorState {
     pub(crate) frame: Rc<RefCell<FrameLayout>>,
     pub(crate) cull: Rc<RefCell<super::cull::CullState>>,
     /// The accessible value (document text), cached per revision (D8).
-    pub(crate) a11y_value: RefCell<Option<(u64, SharedString)>>,
+    pub(crate) a11y: RefCell<Option<(u64, Rc<AccessibleDocument>)>>,
     /// Scroll container to keep the caret in view (see `set_scroll_handle`).
     pub(crate) scroll_handle: Option<gpui::ScrollHandle>,
     base_dir: Option<PathBuf>,
@@ -520,7 +525,7 @@ impl BlockEditorState {
             projection: ProjectionCache::default(),
             frame: Rc::default(),
             cull: Rc::default(),
-            a11y_value: RefCell::default(),
+            a11y: RefCell::default(),
             scroll_handle: Some(gpui::ScrollHandle::new()),
             base_dir: None,
             image_store,
@@ -947,27 +952,24 @@ impl BlockEditorState {
         }
     }
 
-    /// The document as plain text for assistive technology (D8): leaves in
-    /// order, one per line, inline atoms dropped. Built at most once per
-    /// revision, and only asked for while accessibility is active.
-    pub(crate) fn accessible_value(&self) -> SharedString {
+    /// The plain-text projection used by assistive technology and the
+    /// platform input handler. Built at most once per revision.
+    fn accessible_document(&self) -> Rc<AccessibleDocument> {
         let revision = self.model.revision();
-        if let Some((cached, value)) = &*self.a11y_value.borrow()
+        if let Some((cached, document)) = &*self.a11y.borrow()
             && *cached == revision
         {
-            return value.clone();
+            return document.clone();
         }
-        let doc = &self.model.doc;
-        let value: SharedString = doc
-            .leaves()
-            .iter()
-            .filter_map(|id| doc.leaf_text(*id))
-            .map(|text| text.replace(super::inline::ATOM_CHAR, ""))
-            .collect::<Vec<_>>()
-            .join("\n")
-            .into();
-        *self.a11y_value.borrow_mut() = Some((revision, value.clone()));
-        value
+        let document = Rc::new(AccessibleDocument::new(&self.model.doc));
+        *self.a11y.borrow_mut() = Some((revision, document.clone()));
+        document
+    }
+
+    /// The document as plain text for assistive technology (D8): leaves in
+    /// order, one per line, inline atoms dropped.
+    pub(crate) fn accessible_value(&self) -> SharedString {
+        self.accessible_document().text().clone()
     }
 
     pub(crate) fn snapshot(&mut self) -> Rc<Snapshot> {
@@ -1102,11 +1104,23 @@ impl BlockEditorState {
         self.goal_x = None;
         self.reveal.set(true);
         self.pause_blink(cx);
+        let summary = self.model.take_change_summary().unwrap_or_else(|| {
+            let selection = self.model.selection().clone();
+            ChangeSummary {
+                affected: Vec::new(),
+                selection_before: selection.clone(),
+                selection_after: selection,
+            }
+        });
+        let selection_summary = SelectionSummary::new(self.model.selection().clone());
         cx.emit(BlockEditorEvent::Changed {
             revision: self.model.revision(),
             origin,
+            summary,
         });
-        cx.emit(BlockEditorEvent::SelectionChanged);
+        cx.emit(BlockEditorEvent::SelectionChanged {
+            summary: selection_summary,
+        });
         cx.notify();
     }
 
@@ -1115,7 +1129,8 @@ impl BlockEditorState {
         self.reveal_frames.set(0);
         self.reveal.set(true);
         self.pause_blink(cx);
-        cx.emit(BlockEditorEvent::SelectionChanged);
+        let summary = SelectionSummary::new(self.model.selection().clone());
+        cx.emit(BlockEditorEvent::SelectionChanged { summary });
         cx.notify();
     }
 
@@ -3010,36 +3025,20 @@ impl BlockEditorState {
 
     // ---- IME ---------------------------------------------------------------
 
-    /// The IME sees the caret leaf as its document.
-    fn ime_block(&self) -> Option<BlockId> {
-        if let Some(m) = &self.marked {
-            return Some(m.block);
-        }
-        let (_, head) = self.head_anchor()?;
-        Some(head.block)
-    }
-
-    fn ime_text(&self) -> &str {
-        self.ime_block()
-            .and_then(|id| self.model.doc.leaf_text(id))
-            .unwrap_or("")
-    }
-
-    fn select_utf16(&mut self, block: BlockId, range16: Range<usize>) {
-        let text = self.ime_text();
+    /// Select a full-document UTF-16 range, as reported by `text_for_range`.
+    fn select_utf16(&mut self, range16: Range<usize>) {
+        let document = self.accessible_document();
+        let text = document.text();
         let range = utf16_to_byte(text, range16.start)..utf16_to_byte(text, range16.end);
         let _ = self.model.set_selection(BlockSelection::Text {
-            anchor: BlockPosition::new(block, range.start),
-            head: BlockPosition::new(block, range.end),
+            anchor: document.position_at(range.start),
+            head: document.position_at(range.end),
         });
     }
 
     fn select_marked_or(&mut self, range16: Option<Range<usize>>) {
-        let Some(block) = self.ime_block() else {
-            return;
-        };
         if let Some(range16) = range16 {
-            self.select_utf16(block, range16);
+            self.select_utf16(range16);
         } else if let Some(m) = self.marked.clone() {
             let _ = self.model.set_selection(BlockSelection::Text {
                 anchor: BlockPosition::new(m.block, m.range.start),
@@ -3095,7 +3094,8 @@ impl EntityInputHandler for BlockEditorState {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        let text = self.ime_text();
+        let document = self.accessible_document();
+        let text = document.text();
         let range = utf16_to_byte(text, range16.start)..utf16_to_byte(text, range16.end);
         adjusted.replace(byte_to_utf16(text, range.start)..byte_to_utf16(text, range.end));
         text.get(range).map(str::to_string)
@@ -3107,29 +3107,22 @@ impl EntityInputHandler for BlockEditorState {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let (anchor, head) = self.head_anchor()?;
-        let text = self.ime_text();
-        // Cross-block selections are reported as the caret leaf's part.
-        let in_leaf = |p: BlockPosition| {
-            if p.block == head.block {
-                p.offset
-            } else if self.model.doc.cmp_positions(p, head).ok() == Some(std::cmp::Ordering::Less) {
-                0
-            } else {
-                text.len()
-            }
-        };
-        let (a, h) = (in_leaf(anchor), head.offset);
+        let document = self.accessible_document();
+        let (range, reversed) = document.byte_range(self.model.selection())?;
+        let text = document.text();
         Some(UTF16Selection {
-            range: byte_to_utf16(text, a.min(h))..byte_to_utf16(text, a.max(h)),
-            reversed: h < a,
+            range: byte_to_utf16(text, range.start)..byte_to_utf16(text, range.end),
+            reversed,
         })
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
         let m = self.marked.as_ref()?;
-        let text = self.model.doc.leaf_text(m.block)?;
-        Some(byte_to_utf16(text, m.range.start)..byte_to_utf16(text, m.range.end))
+        let document = self.accessible_document();
+        let start = document.offset_of(BlockPosition::new(m.block, m.range.start))?;
+        let end = document.offset_of(BlockPosition::new(m.block, m.range.end))?;
+        let text = document.text();
+        Some(byte_to_utf16(text, start)..byte_to_utf16(text, end))
     }
 
     fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
@@ -3241,19 +3234,19 @@ impl EntityInputHandler for BlockEditorState {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let block = self.ime_block()?;
-        let text = self.ime_text();
-        let start = utf16_to_byte(text, range16.start);
-        let end = utf16_to_byte(text, range16.end);
+        let document = self.accessible_document();
+        let text = document.text();
+        let start = document.position_at(utf16_to_byte(text, range16.start));
+        let end = document.position_at(utf16_to_byte(text, range16.end));
         let frame = self.frame.borrow();
         let width = self.style.caret_width();
-        let a = frame.caret_bounds(BlockPosition::new(block, start), width)?;
-        let b = frame.caret_bounds(BlockPosition::new(block, end), width)?;
+        let a = frame.caret_bounds(start, width)?;
+        let b = frame.caret_bounds(end, width)?;
         Some(Bounds::from_corners(
-            a.origin,
+            gpui::point(a.left().min(b.left()), a.top().min(b.top())),
             gpui::point(
-                b.origin.x.max(a.origin.x + width),
-                a.origin.y + a.size.height,
+                a.right().max(b.right()).max(a.left() + width),
+                a.bottom().max(b.bottom()),
             ),
         ))
     }
@@ -3265,10 +3258,9 @@ impl EntityInputHandler for BlockEditorState {
         _: &mut Context<Self>,
     ) -> Option<usize> {
         let pos = self.frame.borrow().hit_test(at)?;
-        if Some(pos.block) != self.ime_block() {
-            return None;
-        }
-        Some(byte_to_utf16(self.ime_text(), pos.offset))
+        let document = self.accessible_document();
+        let offset = document.offset_of(pos)?;
+        Some(byte_to_utf16(document.text(), offset))
     }
 }
 

@@ -318,6 +318,146 @@ fn events(
     count
 }
 
+fn collect_events(
+    editor: &Entity<BlockEditorState>,
+    cx: &mut VisualTestContext,
+) -> std::rc::Rc<std::cell::RefCell<Vec<crate::BlockEditorEvent>>> {
+    let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let sink = events.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(editor, move |_, event: &crate::BlockEditorEvent, _| {
+            sink.borrow_mut().push(event.clone());
+        })
+        .detach();
+    });
+    events
+}
+
+#[gpui::test]
+fn change_summary_reports_affected_block_and_selection(cx: &mut TestAppContext) {
+    use crate::{BlockEditorEvent, EditOrigin};
+    let (editor, cx) = open(cx, "a\n\nb");
+    let block = editor.read_with(cx, |e, _| {
+        e.model().document().leaves().next().unwrap().id()
+    });
+    caret_at(&editor, cx, 0, 1);
+    let events = collect_events(&editor, cx);
+    type_text(cx, "x");
+    let (origin, summary) = events
+        .borrow()
+        .iter()
+        .find_map(|event| match event {
+            BlockEditorEvent::Changed {
+                origin, summary, ..
+            } => Some((*origin, summary.clone())),
+            _ => None,
+        })
+        .expect("typing emits Changed");
+    assert_eq!(origin, EditOrigin::Typing);
+    assert_eq!(summary.affected, vec![block]);
+    let BlockSelection::Text { anchor, head } = &summary.selection_before else {
+        panic!("expected a text selection");
+    };
+    assert_eq!((anchor.offset, head.offset), (1, 1));
+    let BlockSelection::Text { anchor, head } = &summary.selection_after else {
+        panic!("expected a text selection");
+    };
+    assert_eq!((anchor.offset, head.offset), (2, 2));
+}
+
+#[gpui::test]
+fn selection_changed_event_carries_the_selection(cx: &mut TestAppContext) {
+    use crate::BlockEditorEvent;
+    let (editor, cx) = open(cx, "abc");
+    let events = collect_events(&editor, cx);
+    keys(cx, "shift-right");
+    let summary = events
+        .borrow()
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            BlockEditorEvent::SelectionChanged { summary } => Some(summary.clone()),
+            _ => None,
+        })
+        .expect("shift-right emits SelectionChanged");
+    let BlockSelection::Text { anchor, head } = &summary.selection else {
+        panic!("expected a text selection");
+    };
+    assert_eq!((anchor.offset, head.offset), (0, 1));
+    assert_eq!(summary.caret.map(|caret| caret.offset), Some(1));
+}
+
+#[gpui::test]
+fn undo_and_redo_events_report_their_origin_and_selection(cx: &mut TestAppContext) {
+    use crate::{BlockEditorEvent, EditOrigin};
+    let (editor, cx) = open(cx, "a");
+    caret_at(&editor, cx, 0, 1);
+    type_text(cx, "x");
+    let events = collect_events(&editor, cx);
+
+    editor.update(cx, |e, cx| e.undo(cx));
+    let changed = events
+        .borrow()
+        .iter()
+        .find_map(|event| match event {
+            BlockEditorEvent::Changed {
+                origin, summary, ..
+            } => Some((*origin, summary.clone())),
+            _ => None,
+        })
+        .expect("undo emits Changed");
+    assert_eq!(changed.0, EditOrigin::Undo);
+    let BlockSelection::Text { head, .. } = &changed.1.selection_after else {
+        panic!("expected a text selection");
+    };
+    assert_eq!(head.offset, 1);
+
+    events.borrow_mut().clear();
+    editor.update(cx, |e, cx| e.redo(cx));
+    let changed = events
+        .borrow()
+        .iter()
+        .find_map(|event| match event {
+            BlockEditorEvent::Changed {
+                origin, summary, ..
+            } => Some((*origin, summary.clone())),
+            _ => None,
+        })
+        .expect("redo emits Changed");
+    assert_eq!(changed.0, EditOrigin::Redo);
+    let BlockSelection::Text { head, .. } = &changed.1.selection_after else {
+        panic!("expected a text selection");
+    };
+    assert_eq!(head.offset, 2);
+}
+
+#[gpui::test]
+fn change_summary_includes_removed_blocks(cx: &mut TestAppContext) {
+    use crate::{BlockEditorEvent, EditorCommand};
+    let (editor, cx) = open(cx, "one\n\ntwo");
+    let ids: Vec<_> = editor.read_with(cx, |e, _| {
+        e.model()
+            .document()
+            .leaves()
+            .map(|leaf| leaf.id())
+            .collect()
+    });
+    editor.update(cx, |e, cx| e.run(EditorCommand::SelectAll, cx).unwrap());
+    let events = collect_events(&editor, cx);
+    type_text(cx, "x");
+    let summary = events
+        .borrow()
+        .iter()
+        .find_map(|event| match event {
+            BlockEditorEvent::Changed { summary, .. } => Some(summary.clone()),
+            _ => None,
+        })
+        .expect("typing emits Changed");
+    for id in ids {
+        assert!(summary.affected.contains(&id), "missing {id:?}");
+    }
+}
+
 /// Review P1: an empty composition must not leave an undo group open.
 #[gpui::test]
 fn empty_ime_mark_does_not_leak_undo_group(cx: &mut TestAppContext) {
@@ -376,6 +516,12 @@ fn ime_over_cross_block_selection(cx: &mut TestAppContext) {
         )
         .unwrap();
     });
+    let range =
+        cx.update(|window, cx| editor.update(cx, |e, cx| e.selected_text_range(false, window, cx)));
+    assert_eq!(
+        range.map(|selection| (selection.range, selection.reversed)),
+        Some((1..6, false))
+    );
     cx.update(|window, cx| {
         editor.update(cx, |e, cx| {
             e.replace_and_mark_text_in_range(None, "x", None, window, cx);
@@ -1555,7 +1701,7 @@ fn accessibility_roles_and_cached_value(cx: &mut TestAppContext) {
     assert_eq!(value.as_ref(), "Title\ntext \na\ncode");
     // Cached for the current revision.
     let cached = editor.read_with(cx, |e, _| {
-        e.a11y_value.borrow().as_ref().map(|(rev, _)| *rev) == Some(e.model().revision())
+        e.a11y.borrow().as_ref().map(|(rev, _)| *rev) == Some(e.model().revision())
     });
     assert!(cached);
     caret_at(&editor, cx, 0, 5);

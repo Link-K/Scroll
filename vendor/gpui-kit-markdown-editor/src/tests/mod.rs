@@ -1,3 +1,4 @@
+mod a11y;
 mod commands;
 mod host;
 mod projection;

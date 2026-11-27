@@ -13,12 +13,13 @@ use gpui::SharedString;
 use super::{
     command::CommandError,
     document::{DocumentRef, EditorDocument},
+    event::ChangeSummary,
     import::parse_document,
     kind::BlockKind,
     marks::{MarkKind, MarkSet, MarkState},
     position::BlockPosition,
     selection::{BlockSelection, SelectionError},
-    transaction::{EditOrigin, Transaction, TransactionBuilder},
+    transaction::{EditOrigin, Transaction, TransactionBuilder, affected_blocks},
     undo::BlockUndoManager,
 };
 use gpui_kit::base::text::{MarkdownExtensions, editor_host::TextMark};
@@ -35,6 +36,8 @@ pub struct BlockEditorModel {
     /// Toolbar marks at a collapsed caret; cleared when the caret moves.
     pub(crate) stored_marks: Option<TextMark>,
     pub(crate) history: BlockUndoManager,
+    /// Accumulated summary for the next `Changed` event.
+    pub(crate) pending_change: Option<ChangeSummary>,
 }
 
 impl BlockEditorModel {
@@ -55,6 +58,7 @@ impl BlockEditorModel {
             selection,
             stored_marks: None,
             history: BlockUndoManager::default(),
+            pending_change: None,
         })
     }
 
@@ -67,6 +71,7 @@ impl BlockEditorModel {
         self.selection = BlockSelection::caret(self.doc.first_caret());
         self.stored_marks = None;
         self.history.clear();
+        self.pending_change = None;
         Ok(())
     }
 
@@ -201,9 +206,16 @@ impl BlockEditorModel {
         if Transaction::replay(&entry.inverse, &mut self.doc).is_err() {
             return false;
         }
+        let mut summary = ChangeSummary {
+            affected: affected_blocks(&entry.inverse, &entry.steps),
+            selection_before: entry.selection_after.clone(),
+            selection_after: entry.selection_before.clone(),
+        };
         self.selection = self.valid_or_start(entry.selection_before.clone());
         self.stored_marks = None;
         self.history.push_redo(entry);
+        summary.selection_after = self.selection.clone();
+        self.pending_change = Some(summary);
         true
     }
 
@@ -215,9 +227,16 @@ impl BlockEditorModel {
         if Transaction::replay(&entry.steps, &mut self.doc).is_err() {
             return false;
         }
+        let mut summary = ChangeSummary {
+            affected: affected_blocks(&entry.steps, &entry.inverse),
+            selection_before: entry.selection_before.clone(),
+            selection_after: entry.selection_after.clone(),
+        };
         self.selection = self.valid_or_start(entry.selection_after.clone());
         self.stored_marks = None;
         self.history.push_undo(entry);
+        summary.selection_after = self.selection.clone();
+        self.pending_change = Some(summary);
         true
     }
 
@@ -259,13 +278,39 @@ impl BlockEditorModel {
         // Without an explicit caret, map the old selection through the steps.
         let after = after
             .or_else(|| tx.map_selection(&before))
-            .unwrap_or(before);
+            .unwrap_or_else(|| before.clone());
         let after = self.valid_or_start(after);
         let mut tx = tx;
         tx.selection_after = after.clone();
         self.selection = after;
+        if changed {
+            self.record_change(ChangeSummary {
+                affected: affected_blocks(&tx.steps, &tx.inverse),
+                selection_before: before,
+                selection_after: self.selection.clone(),
+            });
+        }
         self.history.record(tx);
         Ok(changed)
+    }
+
+    fn record_change(&mut self, summary: ChangeSummary) {
+        match &mut self.pending_change {
+            Some(pending) => {
+                for id in summary.affected {
+                    if !pending.affected.contains(&id) {
+                        pending.affected.push(id);
+                    }
+                }
+                pending.selection_after = summary.selection_after;
+            }
+            None => self.pending_change = Some(summary),
+        }
+    }
+
+    /// Take the accumulated summary for the edit group that just committed.
+    pub(crate) fn take_change_summary(&mut self) -> Option<ChangeSummary> {
+        self.pending_change.take()
     }
 
     #[cfg(test)]

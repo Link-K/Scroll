@@ -18,3 +18,8 @@ application seams.
   pencil affordance on a custom block.
 - Keep the culling code compatible with the workspace Rust toolchain by using
   `i & i.wrapping_neg()` instead of the unstable `isolate_lowest_one`.
+- Emit `ChangeSummary` / `SelectionSummary` payloads in editor events and
+  remove the unused `BlockKind::Image` variant.
+- Report full-document text ranges to the platform input handler while keeping
+  IME composition scoped to caret leaves, and cache the plain-text projection
+  per revision.

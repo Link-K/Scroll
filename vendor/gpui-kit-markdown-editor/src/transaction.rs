@@ -75,6 +75,33 @@ impl Transaction {
     }
 }
 
+/// Every block touched by a forward step list and the inverse steps that
+/// recorded removals. Ids keep first-seen order.
+pub(crate) fn affected_blocks(steps: &[Step], inverse: &[Step]) -> Vec<BlockId> {
+    let mut ids = Vec::new();
+    for step in steps.iter().chain(inverse.iter()) {
+        match step {
+            Step::ReplaceText { block, .. }
+            | Step::SetKind { block, .. }
+            | Step::ReplacePlain { block, .. } => ids.push(*block),
+            Step::InsertBlocks { parent, blocks, .. } => {
+                ids.push(*parent);
+                for block in blocks {
+                    block.ids(&mut ids);
+                }
+            }
+            Step::RemoveBlocks { parent, .. } => ids.push(*parent),
+        }
+    }
+    let mut unique = Vec::with_capacity(ids.len());
+    for id in ids {
+        if !unique.contains(&id) {
+            unique.push(id);
+        }
+    }
+    unique
+}
+
 /// Builds a transaction against the live document. Every change goes
 /// through [`TransactionBuilder::step`], which records the step and its
 /// inverse.

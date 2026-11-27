@@ -9,7 +9,7 @@ Design: `docs/design/block-editor.md` (tracking: longbridge/gpui-kit#3049).
 
 | Item | Role |
 |---|---|
-| `BlockEditorState` | Entity: model + focus + IME + key bindings. `new`, `with_source`, `set_source`, `source`, `run(EditorCommand)`, `undo`/`redo`, `set_selection`, `set_readonly`, `set_editor_style`, `set_scroll_handle`. Emits `BlockEditorEvent::{Changed, SelectionChanged}`; no event for no-op commands. |
+| `BlockEditorState` | Entity: model + focus + IME + key bindings. `new`, `with_source`, `set_source`, `source`, `run(EditorCommand)`, `undo`/`redo`, `set_selection`, `set_readonly`, `set_editor_style`, `set_scroll_handle`. Emits `BlockEditorEvent::{Changed, SelectionChanged}` with `ChangeSummary` / `SelectionSummary` payloads; no event for no-op commands. |
 | `BlockEditor` | View: `BlockEditor::new(&state)`. Renders through gpui-kit's text renderer. |
 | `BlockEditorModel` | Headless model (document, selection, history, commands). |
 | `EditorCommand` | `ToggleMark`, `ApplyMark`, `SetBlockKind`, `ToggleList`, `ToggleTask`, `Indent`, `Outdent`, `MoveBlocks`, `InsertBlock`, `SelectAll`, `DeleteSelection`. |

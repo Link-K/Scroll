@@ -43,12 +43,14 @@
 // Resolve existing GPUI paths and macro expansions through the Kit facade.
 extern crate gpui_kit as gpui;
 
+mod a11y;
 mod command;
 mod cull;
 mod direct;
 mod document;
 mod editor;
 mod element;
+mod event;
 mod frame;
 mod host;
 mod id;
@@ -91,6 +93,7 @@ pub use command::{CommandError, EditorCommand};
 pub use document::{BlockRef, DocumentRef};
 pub use editor::BlockEditorModel;
 pub use element::BlockEditor;
+pub use event::{ChangeSummary, SelectionSummary};
 pub use gpui_kit::base::text::editor_host::ColumnAlign;
 pub use input_rule::InputRule;
 /// Shows or hides the optional toolbar. Unbound by default; bind it in the
