@@ -45,7 +45,7 @@ cargo fmt --manifest-path vendor/gpui-kit-markdown-editor/Cargo.toml -- --check
 cargo clippy --manifest-path vendor/gpui-kit-markdown-editor/Cargo.toml --all-targets --locked -- -D warnings
 cargo test --manifest-path vendor/gpui-kit-markdown-editor/Cargo.toml --locked
 cargo build --release --locked
-pwsh -File scripts/package.ps1 -Version 0.4.0
+pwsh -File scripts/package.ps1 -Version 0.4.1
 ```
 
 The vendored editor is excluded from the workspace, so run its format, Clippy,

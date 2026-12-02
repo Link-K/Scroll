@@ -3,6 +3,14 @@
 All notable changes to Scroll are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## 0.4.1 - 2026-12-02
+
+### Fixed
+
+- HTML and PDF exports now embed local images relative to the document
+  directory, so exported pages no longer lose images when notes reference
+  `assets`, sibling folders, or nested relative paths.
+
 ## 0.4.0 - 2026-11-27
 
 ### Added

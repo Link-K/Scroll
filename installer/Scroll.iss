@@ -1,8 +1,8 @@
 #ifndef MyVersion
-  #define MyVersion "0.4.0"
+  #define MyVersion "0.4.1"
 #endif
 #ifndef SourceDir
-  #define SourceDir "..\dist\Scroll-0.4.0-windows-x64"
+  #define SourceDir "..\dist\Scroll-0.4.1-windows-x64"
 #endif
 
 #define MyAppName "Scroll"

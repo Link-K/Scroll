@@ -464,10 +464,7 @@ impl ScrollApp {
             .to_string();
         let source = tab.doc.source.clone();
         let title = tab.doc.title();
-        let root = self
-            .workspace
-            .as_ref()
-            .map(|workspace| workspace.root.clone());
+        let document_dir = tab.doc.path.parent().map(|parent| parent.to_path_buf());
         self.prompt_open = true;
         let receiver = cx.prompt_for_new_path(&directory, Some(&file_name));
         cx.spawn(async move |weak, cx| {
@@ -493,7 +490,12 @@ impl ScrollApp {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    match export::export_html(&destination, &source, &title, root.as_deref()) {
+                    match export::export_html(
+                        &destination,
+                        &source,
+                        &title,
+                        document_dir.as_deref(),
+                    ) {
                         Ok(()) => ExportOutcome::Exported(destination.to_path_buf()),
                         Err(error) => ExportOutcome::Failed(error.to_string()),
                     }
@@ -536,10 +538,7 @@ impl ScrollApp {
             .to_string();
         let source = tab.doc.source.clone();
         let title = tab.doc.title();
-        let root = self
-            .workspace
-            .as_ref()
-            .map(|workspace| workspace.root.clone());
+        let document_dir = tab.doc.path.parent().map(|parent| parent.to_path_buf());
         self.prompt_open = true;
         let receiver = cx.prompt_for_new_path(&directory, Some(&file_name));
         cx.spawn(async move |weak, cx| {
@@ -565,11 +564,16 @@ impl ScrollApp {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    match export::export_pdf(&destination, &source, &title, root.as_deref()) {
+                    match export::export_pdf(&destination, &source, &title, document_dir.as_deref())
+                    {
                         Ok(()) => ExportOutcome::Exported(destination.to_path_buf()),
                         Err(scroll_core::PdfExportError::BrowserNotFound) => {
-                            match export::write_print_preview(&source, &title)
-                                .and_then(|path| open::that(path).map_err(Into::into))
+                            match export::write_print_preview(
+                                &source,
+                                &title,
+                                document_dir.as_deref(),
+                            )
+                            .and_then(|path| open::that(path).map_err(Into::into))
                             {
                                 Ok(()) => ExportOutcome::PrintPreview,
                                 Err(error) => ExportOutcome::Failed(error.to_string()),
