@@ -1345,10 +1345,13 @@ impl ScrollApp {
     }
 
     fn asset_directory(&self, index: usize) -> Option<PathBuf> {
-        if let Some(workspace) = self.workspace.as_ref() {
-            return Some(workspace.root.join("assets"));
+        let note_dir = self.tabs.get(index)?.doc.path.parent();
+        if let Some(note_dir) = note_dir.filter(|dir| !dir.as_os_str().is_empty()) {
+            return Some(note_dir.join("assets"));
         }
-        Some(self.tabs.get(index)?.doc.path.parent()?.join("assets"))
+        self.workspace
+            .as_ref()
+            .map(|workspace| workspace.root.join("assets"))
     }
 
     fn toggle_source_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3979,7 +3982,9 @@ mod tests {
     #[::gpui::test]
     fn pasting_an_image_saves_it_and_inserts_a_relative_reference(cx: &mut TestAppContext) {
         let fixture = Fixture::new(cx);
-        let path = fixture.root.join("alpha.md");
+        let note_dir = fixture.root.join("notes");
+        let path = note_dir.join("pasted.md");
+        std::fs::write(&path, "# Pasted\n\nFirst paragraph.\n").unwrap();
         fixture.update(cx, |app, window, cx| {
             app.open_file(path, cx);
             let editor = app.ensure_editor(0, window, cx).unwrap();
@@ -4005,7 +4010,7 @@ mod tests {
         cx.run_until_parked();
 
         fixture.update(cx, |app, _, _| {
-            let assets = app.workspace.as_ref().unwrap().root.join("assets");
+            let assets = note_dir.join("assets");
             let files: Vec<_> = std::fs::read_dir(&assets)
                 .unwrap()
                 .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
@@ -4018,6 +4023,7 @@ mod tests {
                     .source
                     .contains(&format!("assets/{}", files[0]))
             );
+            assert!(!fixture.root.join("assets").exists());
         });
     }
 

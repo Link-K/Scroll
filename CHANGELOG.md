@@ -3,6 +3,13 @@
 All notable changes to Scroll are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## 0.4.2 - 2026-12-04
+
+### Changed
+
+- Pasting an image now saves it to an `assets` folder beside the current note
+  instead of the workspace root, and inserts a matching relative reference.
+
 ## 0.4.1 - 2026-12-02
 
 ### Fixed
