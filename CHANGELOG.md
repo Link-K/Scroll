@@ -3,6 +3,25 @@
 All notable changes to Scroll are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## 0.5.0 - 2026-12-05
+
+### Added
+
+- The workspace tree now lists common image formats alongside Markdown files
+  and opens them in read-only tabs with viewport-aware scaling.
+- Quick open includes images, while full-text search continues to scan only
+  Markdown files.
+
+### Changed
+
+- Opening a workspace now starts with all folders collapsed instead of expanding
+  the entire tree.
+
+### Fixed
+
+- Image tabs reload automatically when their files change on disk and never
+  pass through Markdown save, export, or source-mode paths.
+
 ## 0.4.2 - 2026-12-04
 
 ### Changed

@@ -5,7 +5,7 @@ Scroll is a local-first Markdown writing app for Windows built with Rust and
 documents as plain `.md` files and edits them in a Typora-style live canvas,
 with math, Mermaid, tables, and a source-mode escape hatch.
 
-Version 0.4.2 targets Windows x64. The release is unsigned and does not include
+Version 0.5.0 targets Windows x64. The release is unsigned and does not include
 automatic updates.
 
 ## Features
@@ -16,7 +16,8 @@ automatic updates.
   inserts a relative reference in the note.
 - `Ctrl+/` source mode for exact Markdown editing and recovery.
 - Formula and diagram source popups from the rendered document.
-- Workspace tree with collapsible folders, quick open, and full-text search.
+- Workspace tree with collapsible folders, quick open, image previews, and
+  full-text search.
 - Search results jump to the matching block and briefly highlight it.
 - Outline navigation top-aligns headings without moving the selection or
   entering edit mode.
@@ -39,11 +40,11 @@ self-contained and do not depend on the original workspace paths.
 
 ## Install
 
-Download one of the `v0.4.2` assets:
+Download one of the `v0.5.0` assets:
 
-- `Scroll-0.4.2-windows-x64-setup.exe` installs per user into
+- `Scroll-0.5.0-windows-x64-setup.exe` installs per user into
   `%LOCALAPPDATA%\Programs\Scroll`.
-- `Scroll-0.4.2-windows-x64.zip` is a portable build.
+- `Scroll-0.5.0-windows-x64.zip` is a portable build.
 
 The binaries are not code-signed. Windows SmartScreen may show an unrecognized
 app warning; choose **More info** and verify the publisher/source before running
@@ -62,7 +63,8 @@ cargo run -p scroll-app
 cargo run -p scroll-app -- "C:\path\to\notes"
 ```
 
-The optional positional argument opens a Markdown file or a workspace folder.
+The optional positional argument opens a Markdown file, an image file, or a
+workspace folder.
 
 ## Verify
 
@@ -74,7 +76,7 @@ cargo fmt --manifest-path vendor/gpui-kit-markdown-editor/Cargo.toml -- --check
 cargo clippy --manifest-path vendor/gpui-kit-markdown-editor/Cargo.toml --all-targets --locked -- -D warnings
 cargo test --manifest-path vendor/gpui-kit-markdown-editor/Cargo.toml --locked
 cargo build --release --locked
-pwsh -File scripts/package.ps1 -Version 0.4.2
+pwsh -File scripts/package.ps1 -Version 0.5.0
 ```
 
 The vendored editor is excluded from the workspace, so run its checks
@@ -87,14 +89,14 @@ create its IPC pipes; run that test outside the sandbox.
 ## Package
 
 `scripts/package.ps1` stages `scroll.exe`, `README.md`, `CHANGELOG.md`, and
-`LICENSE`, then writes `dist/Scroll-0.4.2-windows-x64.zip`.
+`LICENSE`, then writes `dist/Scroll-0.5.0-windows-x64.zip`.
 
 The Inno Setup source is `installer/Scroll.iss`. Build the per-user installer
 after packaging:
 
 ```powershell
-iscc /DMyVersion=0.4.2 `
-  /DSourceDir="$PWD\dist\Scroll-0.4.2-windows-x64" `
+iscc /DMyVersion=0.5.0 `
+  /DSourceDir="$PWD\dist\Scroll-0.5.0-windows-x64" `
   installer\Scroll.iss
 ```
 
