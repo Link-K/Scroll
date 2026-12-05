@@ -4,8 +4,9 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
+use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, Theme, ThemeMode};
@@ -19,7 +20,7 @@ use markdown_editor::{
 use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
 use scroll_core::document::{MarkdownDocument, parse_blocks};
 use scroll_core::export;
-use scroll_core::{FileEntry, Locale, Settings, ThemePreference, Workspace, tr};
+use scroll_core::{FileEntry, Locale, Settings, ThemePreference, Workspace, is_image, tr};
 
 mod ui_motion;
 
@@ -97,12 +98,104 @@ struct Palette {
 }
 
 struct Tab {
-    doc: MarkdownDocument,
+    content: TabContent,
     view: TabView,
     editor: Option<Entity<BlockEditorState>>,
     source_editor: Option<Entity<TextareaState>>,
     scroll: ScrollHandle,
     subscriptions: Vec<Subscription>,
+}
+
+enum TabContent {
+    Markdown(MarkdownDocument),
+    Image(ImageDocument),
+}
+
+struct ImageDocument {
+    path: PathBuf,
+    image: Arc<Image>,
+    dimensions: Option<(u32, u32)>,
+    modified: Option<SystemTime>,
+    file_len: u64,
+}
+
+impl Tab {
+    fn path(&self) -> &Path {
+        match &self.content {
+            TabContent::Markdown(document) => &document.path,
+            TabContent::Image(document) => &document.path,
+        }
+    }
+
+    fn title(&self) -> String {
+        match &self.content {
+            TabContent::Markdown(document) => document.title(),
+            TabContent::Image(document) => document.title(),
+        }
+    }
+
+    fn dirty(&self) -> bool {
+        match &self.content {
+            TabContent::Markdown(document) => document.dirty(),
+            TabContent::Image(_) => false,
+        }
+    }
+
+    fn markdown(&self) -> Option<&MarkdownDocument> {
+        match &self.content {
+            TabContent::Markdown(document) => Some(document),
+            TabContent::Image(_) => None,
+        }
+    }
+
+    fn markdown_mut(&mut self) -> Option<&mut MarkdownDocument> {
+        match &mut self.content {
+            TabContent::Markdown(document) => Some(document),
+            TabContent::Image(_) => None,
+        }
+    }
+
+    fn image(&self) -> Option<&ImageDocument> {
+        match &self.content {
+            TabContent::Markdown(_) => None,
+            TabContent::Image(document) => Some(document),
+        }
+    }
+
+    fn is_markdown(&self) -> bool {
+        matches!(&self.content, TabContent::Markdown(_))
+    }
+}
+
+impl ImageDocument {
+    fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let format = image_format(&path).ok_or_else(|| anyhow::anyhow!("{}", path.display()))?;
+        let bytes = std::fs::read(&path)?;
+        let dimensions = image_dimensions(&path);
+        let (modified, file_len) = file_fingerprint(&path);
+        Ok(Self {
+            path,
+            image: Arc::new(Image::from_bytes(format, bytes)),
+            dimensions,
+            modified,
+            file_len,
+        })
+    }
+
+    fn title(&self) -> String {
+        self.path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.path.to_string_lossy().into_owned())
+    }
+
+    fn has_external_change(&self) -> bool {
+        let Ok(metadata) = std::fs::metadata(&self.path) else {
+            return true;
+        };
+        metadata.modified().ok() != self.modified || metadata.len() != self.file_len
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -365,16 +458,12 @@ impl ScrollApp {
                 match result {
                     Ok(workspace) => {
                         let truncated = workspace.truncated;
-                        let collapsed_dirs = if truncated {
-                            workspace
-                                .entries
-                                .iter()
-                                .filter(|entry| entry.is_dir)
-                                .map(|entry| entry.path.clone())
-                                .collect()
-                        } else {
-                            HashSet::new()
-                        };
+                        let collapsed_dirs = workspace
+                            .entries
+                            .iter()
+                            .filter(|entry| entry.is_dir)
+                            .map(|entry| entry.path.clone())
+                            .collect();
                         state.workspace = Some(workspace);
                         state.tabs.clear();
                         state.active_tab = None;
@@ -455,16 +544,19 @@ impl ScrollApp {
         let Some(tab) = self.active_tab() else {
             return;
         };
-        let suggested = export::default_export_path(&tab.doc.path);
+        let Some(document) = tab.markdown() else {
+            return;
+        };
+        let suggested = export::default_export_path(&document.path);
         let directory = self.export_directory(&suggested);
         let file_name = suggested
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("document.html")
             .to_string();
-        let source = tab.doc.source.clone();
-        let title = tab.doc.title();
-        let document_dir = tab.doc.path.parent().map(|parent| parent.to_path_buf());
+        let source = document.source.clone();
+        let title = document.title();
+        let document_dir = document.path.parent().map(|parent| parent.to_path_buf());
         self.prompt_open = true;
         let receiver = cx.prompt_for_new_path(&directory, Some(&file_name));
         cx.spawn(async move |weak, cx| {
@@ -529,16 +621,19 @@ impl ScrollApp {
         let Some(tab) = self.active_tab() else {
             return;
         };
-        let suggested = export::default_pdf_path(&tab.doc.path);
+        let Some(document) = tab.markdown() else {
+            return;
+        };
+        let suggested = export::default_pdf_path(&document.path);
         let directory = self.export_directory(&suggested);
         let file_name = suggested
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("document.pdf")
             .to_string();
-        let source = tab.doc.source.clone();
-        let title = tab.doc.title();
-        let document_dir = tab.doc.path.parent().map(|parent| parent.to_path_buf());
+        let source = document.source.clone();
+        let title = document.title();
+        let document_dir = document.path.parent().map(|parent| parent.to_path_buf());
         self.prompt_open = true;
         let receiver = cx.prompt_for_new_path(&directory, Some(&file_name));
         cx.spawn(async move |weak, cx| {
@@ -692,19 +787,45 @@ impl ScrollApp {
     fn open_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.atom_editor = None;
         self.link_editor = None;
-        if let Some(index) = self.tabs.iter().position(|tab| tab.doc.path == path) {
+        if let Some(index) = self.tabs.iter().position(|tab| tab.path() == path) {
             self.active_tab = Some(index);
             self.pending_reveal = None;
             cx.notify();
             return;
         }
+
+        if is_image(&path) {
+            match ImageDocument::open(&path) {
+                Ok(document) => {
+                    self.tabs.push(Tab {
+                        content: TabContent::Image(document),
+                        view: TabView::Wysiwyg,
+                        editor: None,
+                        source_editor: None,
+                        scroll: ScrollHandle::new(),
+                        subscriptions: Vec::new(),
+                    });
+                    self.active_tab = Some(self.tabs.len() - 1);
+                    self.pending_reveal = None;
+                    self.sync_file_watcher();
+                    self.status.clear();
+                    cx.notify();
+                }
+                Err(error) => {
+                    self.set_status(format!("{}: {error}", self.t("app.error")));
+                    cx.notify();
+                }
+            }
+            return;
+        }
+
         match MarkdownDocument::open(&path) {
-            Ok(doc) => {
+            Ok(document) => {
                 let large = std::fs::metadata(&path)
                     .map(|metadata| metadata.len() > 10 * 1024 * 1024)
                     .unwrap_or(false);
                 self.tabs.push(Tab {
-                    doc,
+                    content: TabContent::Markdown(document),
                     view: TabView::Wysiwyg,
                     editor: None,
                     source_editor: None,
@@ -733,7 +854,7 @@ impl ScrollApp {
             return;
         }
         self.sync_tab_source(index, cx);
-        if self.tabs[index].doc.dirty() {
+        if self.tabs[index].dirty() {
             self.pending_close = Some(PendingClose::Tab(index));
             cx.notify();
             return;
@@ -790,7 +911,7 @@ impl ScrollApp {
         self.tabs
             .iter()
             .enumerate()
-            .filter_map(|(index, tab)| tab.doc.dirty().then_some(index))
+            .filter_map(|(index, tab)| tab.dirty().then_some(index))
             .collect()
     }
 
@@ -805,12 +926,17 @@ impl ScrollApp {
             }
             return;
         }
-        let source = self.tabs.get(index).and_then(|tab| match tab.view {
-            TabView::Wysiwyg => tab.editor.as_ref().map(|editor| editor.read(cx).source()),
-            TabView::Source => tab
-                .source_editor
-                .as_ref()
-                .map(|editor| editor.read(cx).value().to_string()),
+        let source = self.tabs.get(index).and_then(|tab| {
+            if !tab.is_markdown() {
+                return None;
+            }
+            match tab.view {
+                TabView::Wysiwyg => tab.editor.as_ref().map(|editor| editor.read(cx).source()),
+                TabView::Source => tab
+                    .source_editor
+                    .as_ref()
+                    .map(|editor| editor.read(cx).value().to_string()),
+            }
         });
         if let Some(source) = source {
             self.update_tab_source(index, source);
@@ -819,15 +945,21 @@ impl ScrollApp {
 
     fn update_tab_source(&mut self, index: usize, source: String) {
         if let Some(tab) = self.tabs.get_mut(index)
-            && tab.doc.source != source
+            && let Some(document) = tab.markdown_mut()
+            && document.source != source
         {
-            tab.doc.source = source;
-            tab.doc.blocks = parse_blocks(&tab.doc.source);
+            document.source = source;
+            document.blocks = parse_blocks(&document.source);
         }
     }
 
     fn reload_editors_from_disk(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(source) = self.tabs.get(index).map(|tab| tab.doc.source.clone()) else {
+        let Some(source) = self
+            .tabs
+            .get(index)
+            .and_then(Tab::markdown)
+            .map(|document| document.source.clone())
+        else {
             return;
         };
         if self
@@ -863,13 +995,17 @@ impl ScrollApp {
         let Some(tab) = self.tabs.get(index) else {
             return Ok(());
         };
-        if tab.doc.has_external_change() && tab.doc.dirty() {
+        let Some(document) = tab.markdown() else {
+            return Ok(());
+        };
+        if document.has_external_change() && document.dirty() {
             self.conflict_tab = Some(index);
             return Err(self.t("app.conflict"));
         }
-        let path = tab.doc.path.clone();
+        let path = document.path.clone();
         let result = self.tabs[index]
-            .doc
+            .markdown_mut()
+            .expect("markdown tab checked above")
             .save()
             .map_err(|error| error.to_string());
         if result.is_ok() {
@@ -907,7 +1043,7 @@ impl ScrollApp {
                     return;
                 }
                 if let Some(index) = state.active_tab
-                    && state.tabs.get(index).is_some_and(|tab| tab.doc.dirty())
+                    && state.tabs.get(index).is_some_and(|tab| tab.dirty())
                 {
                     let _ = state.save_tab(index, cx);
                     cx.notify();
@@ -936,8 +1072,8 @@ impl ScrollApp {
         let desired: HashSet<PathBuf> = self
             .tabs
             .iter()
-            .filter(|tab| !tab.doc.untitled)
-            .filter_map(|tab| tab.doc.path.parent().map(Path::to_path_buf))
+            .filter(|tab| tab.markdown().is_none_or(|document| !document.untitled))
+            .filter_map(|tab| tab.path().parent().map(Path::to_path_buf))
             .collect();
         if desired.is_empty() {
             self.file_watcher = None;
@@ -1021,7 +1157,7 @@ impl ScrollApp {
             .tabs
             .iter()
             .enumerate()
-            .filter_map(|(index, tab)| paths_equal(&tab.doc.path, path).then_some(index))
+            .filter_map(|(index, tab)| paths_equal(tab.path(), path).then_some(index))
             .collect();
         if indices.is_empty() {
             return;
@@ -1030,12 +1166,36 @@ impl ScrollApp {
         let mut changed = false;
         let mut reloaded = false;
         for index in indices {
-            let path = self.tabs[index].doc.path.clone();
-            if !self.tabs[index].doc.has_external_change() {
+            let path = self.tabs[index].path().to_path_buf();
+            let is_image_tab = self.tabs[index].image().is_some();
+            let externally_changed = if is_image_tab {
+                self.tabs[index]
+                    .image()
+                    .is_some_and(ImageDocument::has_external_change)
+            } else {
+                self.tabs[index]
+                    .markdown()
+                    .is_some_and(MarkdownDocument::has_external_change)
+            };
+            if !externally_changed {
                 self.take_ignored_event(path.as_path());
                 continue;
             }
-            if self.tabs[index].doc.dirty() {
+            if is_image_tab {
+                match ImageDocument::open(&path) {
+                    Ok(document) => {
+                        self.tabs[index].content = TabContent::Image(document);
+                        reloaded = true;
+                        changed = true;
+                    }
+                    Err(error) => {
+                        self.set_status(format!("{}: {error}", self.t("app.error")));
+                        changed = true;
+                    }
+                }
+                continue;
+            }
+            if self.tabs[index].dirty() {
                 self.conflict_tab = Some(index);
                 self.set_status(self.t("app.conflict"));
                 changed = true;
@@ -1043,7 +1203,7 @@ impl ScrollApp {
             }
             match MarkdownDocument::open(&path) {
                 Ok(document) => {
-                    self.tabs[index].doc = document;
+                    self.tabs[index].content = TabContent::Markdown(document);
                     self.reload_editors_from_disk(index, cx);
                     reloaded = true;
                     changed = true;
@@ -1083,7 +1243,8 @@ impl ScrollApp {
         if self
             .tabs
             .get(tab_index)
-            .is_none_or(|tab| index >= tab.doc.blocks.len())
+            .and_then(Tab::markdown)
+            .is_none_or(|document| index >= document.blocks.len())
         {
             return;
         }
@@ -1099,7 +1260,7 @@ impl ScrollApp {
         if let Some(index) = self.active_tab {
             self.sync_tab_source(index, cx);
         }
-        if self.tabs.iter().any(|tab| tab.doc.dirty()) {
+        if self.tabs.iter().any(Tab::dirty) {
             self.pending_close = Some(PendingClose::Quit);
             self.set_status(self.t("app.close_confirm_hint"));
             cx.notify();
@@ -1172,10 +1333,10 @@ impl ScrollApp {
         if let Some(editor) = self.tabs.get(index).and_then(|tab| tab.editor.as_ref()) {
             return Some(editor.clone());
         }
-        let source = self.tabs.get(index)?.doc.source.clone();
+        let document = self.tabs.get(index)?.markdown()?;
+        let source = document.source.clone();
         let base_dir = self.tabs[index]
-            .doc
-            .path
+            .path()
             .parent()
             .unwrap_or_else(|| Path::new(""))
             .to_path_buf();
@@ -1224,7 +1385,7 @@ impl ScrollApp {
         {
             return Some(editor.clone());
         }
-        let source = self.tabs.get(index)?.doc.source.clone();
+        let source = self.tabs.get(index)?.markdown()?.source.clone();
         let editor = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .default_value(source)
@@ -1315,8 +1476,7 @@ impl ScrollApp {
             return;
         };
         let note_dir = self.tabs[index]
-            .doc
-            .path
+            .path()
             .parent()
             .unwrap_or_else(|| Path::new(""))
             .to_path_buf();
@@ -1345,7 +1505,7 @@ impl ScrollApp {
     }
 
     fn asset_directory(&self, index: usize) -> Option<PathBuf> {
-        let note_dir = self.tabs.get(index)?.doc.path.parent();
+        let note_dir = self.tabs.get(index)?.path().parent();
         if let Some(note_dir) = note_dir.filter(|dir| !dir.as_os_str().is_empty()) {
             return Some(note_dir.join("assets"));
         }
@@ -1358,13 +1518,16 @@ impl ScrollApp {
         let Some(index) = self.active_tab else {
             return;
         };
+        if !self.tabs[index].is_markdown() {
+            return;
+        }
         self.sync_tab_source(index, cx);
         let view = match self.tabs[index].view {
             TabView::Wysiwyg => TabView::Source,
             TabView::Source => TabView::Wysiwyg,
         };
         if view == TabView::Wysiwyg {
-            let source = self.tabs[index].doc.source.clone();
+            let source = self.tabs[index].markdown().unwrap().source.clone();
             let extensions = self.markdown_extensions.clone();
             if BlockEditorModel::from_markdown(&source, extensions).is_err() {
                 self.set_status(self.t("app.parse_error"));
@@ -1380,7 +1543,7 @@ impl ScrollApp {
             }
         } else if let Some(editor) = self.ensure_source_editor(index, window, cx) {
             self.tabs[index].view = view;
-            let source = self.tabs[index].doc.source.clone();
+            let source = self.tabs[index].markdown().unwrap().source.clone();
             editor.update(cx, |state, cx| {
                 state.set_value(source, window, cx);
                 state.focus(window, cx);
@@ -1529,7 +1692,7 @@ impl ScrollApp {
             cx.notify();
             return;
         }
-        let Some(base) = self.tabs.get(tab).and_then(|tab| tab.doc.path.parent()) else {
+        let Some(base) = self.tabs.get(tab).and_then(|tab| tab.path().parent()) else {
             return;
         };
         let path = base.join(url);
@@ -1679,7 +1842,7 @@ impl ScrollApp {
                     return Vec::new();
                 };
                 workspace
-                    .markdown_files()
+                    .openable_files()
                     .filter(|entry| {
                         query.is_empty()
                             || entry.name.to_lowercase().contains(&query)
@@ -1772,7 +1935,8 @@ impl ScrollApp {
                 self.open_file(path, cx);
                 if let Some(index) = self
                     .active_tab()
-                    .and_then(|tab| tab.doc.block_index_for_line(line))
+                    .and_then(Tab::markdown)
+                    .and_then(|document| document.block_index_for_line(line))
                 {
                     self.reveal_block(index, true, cx);
                 }
@@ -1846,12 +2010,16 @@ impl ScrollApp {
         let Some(index) = self.conflict_tab else {
             return;
         };
-        let Some(path) = self.tabs.get(index).map(|tab| tab.doc.path.clone()) else {
+        let Some(path) = self.tabs.get(index).map(|tab| tab.path().to_path_buf()) else {
             self.conflict_tab = None;
             return;
         };
         self.sync_tab_source(index, cx);
-        match self.tabs[index].doc.save() {
+        let Some(document) = self.tabs[index].markdown_mut() else {
+            self.conflict_tab = None;
+            return;
+        };
+        match document.save() {
             Ok(()) => {
                 self.conflict_tab = None;
                 self.ignored_file_events.insert(path);
@@ -1869,13 +2037,13 @@ impl ScrollApp {
         let Some(index) = self.conflict_tab else {
             return;
         };
-        let Some(path) = self.tabs.get(index).map(|tab| tab.doc.path.clone()) else {
+        let Some(path) = self.tabs.get(index).map(|tab| tab.path().to_path_buf()) else {
             self.conflict_tab = None;
             return;
         };
         match MarkdownDocument::open(&path) {
             Ok(doc) => {
-                self.tabs[index].doc = doc;
+                self.tabs[index].content = TabContent::Markdown(doc);
                 self.reload_editors_from_disk(index, cx);
                 self.conflict_tab = None;
                 self.set_status(self.t("app.external_reload"));
@@ -2100,7 +2268,7 @@ impl ScrollApp {
         let collapsed = is_dir && self.collapsed_dirs.contains(&entry.path);
         let active = self
             .active_tab()
-            .is_some_and(|tab| tab.doc.path == entry.path);
+            .is_some_and(|tab| tab.path() == entry.path);
         let path_key = entry.path.to_string_lossy().to_string();
         let background = gpui_kit::base::motion::transition(
             ("file-active", path_key.clone()),
@@ -2120,6 +2288,27 @@ impl ScrollApp {
             window,
             cx,
         );
+        let file_icon = if entry.is_image {
+            Icon::new(AssetIconName::FileImage)
+                .with_size(px(14.))
+                .text_color(colors.accent)
+        } else {
+            Icon::new(IconName::FileText)
+                .with_size(px(14.))
+                .text_color(colors.accent)
+        };
+        let entry_icon = if is_dir {
+            Icon::new(if collapsed {
+                IconName::FolderClosed
+            } else {
+                IconName::FolderOpen
+            })
+            .with_size(px(14.))
+            .text_color(colors.muted)
+            .into_any_element()
+        } else {
+            file_icon.into_any_element()
+        };
         div()
             .id(ElementId::Name(
                 format!("file-{}", entry.path.to_string_lossy()).into(),
@@ -2156,19 +2345,7 @@ impl ScrollApp {
                         )
                     }),
             )
-            .child(
-                Icon::new(if is_dir {
-                    if collapsed {
-                        IconName::FolderClosed
-                    } else {
-                        IconName::FolderOpen
-                    }
-                } else {
-                    IconName::FileText
-                })
-                .with_size(px(14.))
-                .text_color(if is_dir { colors.muted } else { colors.accent }),
-            )
+            .child(entry_icon)
             .child(
                 div()
                     .text_sm()
@@ -2205,6 +2382,15 @@ impl ScrollApp {
                 window,
                 cx,
             );
+            let tab_icon = if tab.is_markdown() {
+                Icon::new(IconName::FileText)
+                    .with_size(px(14.))
+                    .text_color(icon_color)
+            } else {
+                Icon::new(AssetIconName::FileImage)
+                    .with_size(px(14.))
+                    .text_color(icon_color)
+            };
             tabs.push(
                 div()
                     .id(("tab", index))
@@ -2237,17 +2423,13 @@ impl ScrollApp {
                         this.pending_reveal = None;
                         cx.notify();
                     }))
-                    .child(
-                        Icon::new(IconName::FileText)
-                            .with_size(px(14.))
-                            .text_color(icon_color),
-                    )
+                    .child(tab_icon)
                     .child(
                         div()
                             .text_sm()
                             .max_w(px(160.))
                             .truncate()
-                            .child(tab.doc.title()),
+                            .child(tab.title()),
                     )
                     .child(
                         Button::new(("tab-close", index))
@@ -2276,31 +2458,38 @@ impl ScrollApp {
     }
 
     fn render_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        if self.pending_source_toggle {
-            self.pending_source_toggle = false;
-            self.toggle_source_mode(window, cx);
-        }
         let colors = self.colors(cx);
         let Some(index) = self.active_tab else {
             return self.render_empty_editor(cx);
         };
-        let content_width = px(self.settings.content_width + 80.0);
-        let inner = match self.tabs[index].view {
-            TabView::Wysiwyg => {
-                let Some(editor) = self.ensure_editor(index, window, cx) else {
-                    return self.render_source_mode(index, window, cx);
-                };
-                self.apply_pending_reveal(index, &editor, cx);
-                div()
-                    .w_full()
-                    .max_w(content_width)
-                    .mx_auto()
-                    .px(px(40.))
-                    .py_2()
-                    .child(MarkdownEditor::new(&editor).w_full().min_h(px(400.)))
-                    .into_any_element()
+        if self.pending_source_toggle {
+            self.pending_source_toggle = false;
+            if self.tabs[index].is_markdown() {
+                self.toggle_source_mode(window, cx);
             }
-            TabView::Source => self.render_source_mode(index, window, cx),
+        }
+        let content_width = px(self.settings.content_width + 80.0);
+        let inner = match &self.tabs[index].content {
+            TabContent::Markdown(_) => match self.tabs[index].view {
+                TabView::Wysiwyg => {
+                    let Some(editor) = self.ensure_editor(index, window, cx) else {
+                        return self.render_source_mode(index, window, cx);
+                    };
+                    self.apply_pending_reveal(index, &editor, cx);
+                    div()
+                        .w_full()
+                        .max_w(content_width)
+                        .mx_auto()
+                        .px(px(40.))
+                        .py_2()
+                        .child(MarkdownEditor::new(&editor).w_full().min_h(px(400.)))
+                        .into_any_element()
+                }
+                TabView::Source => self.render_source_mode(index, window, cx),
+            },
+            TabContent::Image(document) => {
+                self.render_image_view(document, content_width, window, cx)
+            }
         };
         let scroll = self.tabs[index].scroll.clone();
         div()
@@ -2315,6 +2504,61 @@ impl ScrollApp {
             .child(div().h(px(24.)))
             .child(inner)
             .child(div().h(px(80.)))
+            .into_any_element()
+    }
+
+    fn render_image_view(
+        &self,
+        document: &ImageDocument,
+        content_width: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = self.colors(cx);
+        let viewport_height = f32::from(window.viewport_size().height);
+        let max_height = (viewport_height - 190.0).max(240.0);
+        let max_width = f32::from(content_width);
+        let image = img(ImageSource::Image(document.image.clone())).object_fit(ObjectFit::Contain);
+        let image = if let Some((width, height)) =
+            scaled_image_size(document.dimensions, max_width, max_height)
+        {
+            image.w(px(width)).h(px(height))
+        } else {
+            image.w(px(max_width)).h(px(max_height))
+        };
+        let relative = self
+            .workspace
+            .as_ref()
+            .map(|workspace| workspace.relative(&document.path))
+            .unwrap_or_else(|| document.title());
+
+        div()
+            .w_full()
+            .max_w(content_width)
+            .mx_auto()
+            .px(px(40.))
+            .py_4()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_3()
+            .child(
+                div()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.app_bg)
+                    .p_2()
+                    .child(image),
+            )
+            .child(
+                div()
+                    .max_w_full()
+                    .truncate()
+                    .text_xs()
+                    .text_color(colors.muted)
+                    .child(relative),
+            )
             .into_any_element()
     }
 
@@ -2424,8 +2668,11 @@ impl ScrollApp {
         let Some(tab) = self.active_tab() else {
             return div().into_any_element();
         };
+        let Some(document) = tab.markdown() else {
+            return div().into_any_element();
+        };
         let mut items = Vec::new();
-        for (level, title, index) in tab.doc.outline() {
+        for (level, title, index) in document.outline() {
             items.push(
                 div()
                     .id(("outline", index))
@@ -2479,8 +2726,9 @@ impl ScrollApp {
         let colors = self.colors(cx);
         let title = self
             .active_tab()
-            .map(|tab| tab.doc.title())
+            .map(Tab::title)
             .unwrap_or_else(|| self.t("app.name"));
+        let markdown_active = self.active_tab().is_some_and(Tab::is_markdown);
         div()
             .h(px(52.))
             .px_4()
@@ -2520,10 +2768,9 @@ impl ScrollApp {
                             .truncate()
                             .child(title),
                     )
-                    .when(
-                        self.active_tab().is_some_and(|tab| tab.doc.dirty()),
-                        |this| this.child(div().size(px(6.)).rounded_full().bg(colors.accent)),
-                    ),
+                    .when(self.active_tab().is_some_and(Tab::dirty), |this| {
+                        this.child(div().size(px(6.)).rounded_full().bg(colors.accent))
+                    }),
             )
             .child(
                 Button::new("top-quick-open")
@@ -2546,61 +2793,86 @@ impl ScrollApp {
                         this.open_palette(PaletteKind::Search, window, cx)
                     })),
             )
-            .child(
-                Button::new("top-outline")
-                    .icon(if self.outline_visible {
-                        IconName::PanelRightClose
-                    } else {
-                        IconName::PanelRightOpen
-                    })
-                    .ghost()
-                    .small()
-                    .tooltip(self.t("app.toggle_outline"))
-                    .accessibility_label(self.t("app.toggle_outline"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.outline_visible = !this.outline_visible;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("top-export")
-                    .label(self.t("app.export_html"))
-                    .icon(IconName::Globe)
-                    .ghost()
-                    .small()
-                    .on_click(cx.listener(|this, _, _, cx| this.export_html(cx))),
-            )
-            .child(
-                Button::new("top-export-pdf")
-                    .label(self.t("app.export_pdf"))
-                    .icon(IconName::FileText)
-                    .ghost()
-                    .small()
-                    .on_click(cx.listener(|this, _, _, cx| this.export_pdf(cx))),
-            )
+            .when(markdown_active, |this| {
+                this.child(
+                    Button::new("top-outline")
+                        .icon(if self.outline_visible {
+                            IconName::PanelRightClose
+                        } else {
+                            IconName::PanelRightOpen
+                        })
+                        .ghost()
+                        .small()
+                        .tooltip(self.t("app.toggle_outline"))
+                        .accessibility_label(self.t("app.toggle_outline"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.outline_visible = !this.outline_visible;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("top-export")
+                        .label(self.t("app.export_html"))
+                        .icon(IconName::Globe)
+                        .ghost()
+                        .small()
+                        .on_click(cx.listener(|this, _, _, cx| this.export_html(cx))),
+                )
+                .child(
+                    Button::new("top-export-pdf")
+                        .label(self.t("app.export_pdf"))
+                        .icon(IconName::FileText)
+                        .ghost()
+                        .small()
+                        .on_click(cx.listener(|this, _, _, cx| this.export_pdf(cx))),
+                )
+            })
             .into_any_element()
     }
 
     fn render_statusbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = self.colors(cx);
-        let (words, chars, minutes, save) = if let Some(tab) = self.active_tab() {
-            (
-                tab.doc.word_count(),
-                tab.doc.character_count(),
-                tab.doc.reading_minutes(),
-                if tab.doc.dirty() {
-                    self.t("app.unsaved")
-                } else {
-                    self.t("app.saved")
-                },
-            )
-        } else {
-            (0, 0, 0, String::new())
-        };
-        let mode = self.active_tab().map(|tab| match tab.view {
-            TabView::Wysiwyg => self.t("app.wysiwyg_mode"),
-            TabView::Source => self.t("app.source_mode"),
-        });
+        let mut stats = Vec::new();
+        let mut mode = None;
+        if let Some(tab) = self.active_tab() {
+            match &tab.content {
+                TabContent::Markdown(document) => {
+                    stats.push(format!("{} {}", document.word_count(), self.t("app.words")));
+                    stats.push(format!(
+                        "{} {}",
+                        document.character_count(),
+                        self.t("app.characters")
+                    ));
+                    stats.push(format!(
+                        "{} {}",
+                        document.reading_minutes(),
+                        self.t("app.reading_time")
+                    ));
+                    stats.push(if document.dirty() {
+                        self.t("app.unsaved")
+                    } else {
+                        self.t("app.saved")
+                    });
+                    mode = Some(match tab.view {
+                        TabView::Wysiwyg => self.t("app.wysiwyg_mode"),
+                        TabView::Source => self.t("app.source_mode"),
+                    });
+                }
+                TabContent::Image(document) => {
+                    let format = document
+                        .path
+                        .extension()
+                        .and_then(|extension| extension.to_str())
+                        .unwrap_or_default()
+                        .to_uppercase();
+                    let dimensions = document
+                        .dimensions
+                        .map(|(width, height)| format!(" · {width} × {height}"))
+                        .unwrap_or_default();
+                    stats.push(format!("{format}{dimensions}"));
+                }
+            }
+        }
         div()
             .h(px(28.))
             .px_4()
@@ -2617,10 +2889,7 @@ impl ScrollApp {
             } else {
                 self.status.clone()
             }))
-            .child(format!("{words} {}", self.t("app.words")))
-            .child(format!("{chars} {}", self.t("app.characters")))
-            .child(format!("{minutes} {}", self.t("app.reading_time")))
-            .child(save)
+            .children(stats)
             .when_some(mode, |this, mode| {
                 this.child(
                     Button::new("status-mode")
@@ -2688,12 +2957,16 @@ impl ScrollApp {
                             .as_ref()
                             .map(|workspace| workspace.relative(path))
                             .unwrap_or_default(),
-                        IconName::FileText,
+                        if is_image(path) {
+                            AssetIconName::FileImage
+                        } else {
+                            AssetIconName::FileText
+                        },
                     ),
                     PaletteItem::Command(command) => (
                         self.command_label(*command),
                         String::new(),
-                        IconName::SquareTerminal,
+                        AssetIconName::SquareTerminal,
                     ),
                     PaletteItem::SearchHit {
                         path,
@@ -2707,7 +2980,7 @@ impl ScrollApp {
                                 .unwrap_or_default()
                         ),
                         String::new(),
-                        IconName::Search,
+                        AssetIconName::Search,
                     ),
                 };
                 let item = item.clone();
@@ -3528,7 +3801,7 @@ impl Render for ScrollApp {
         let colors = self.colors(cx);
         let window_title = self
             .active_tab()
-            .map(|tab| format!("{} — Scroll", tab.doc.title()))
+            .map(|tab| format!("{} — Scroll", tab.title()))
             .unwrap_or_else(|| "Scroll".to_string());
         window.set_window_title(&window_title);
 
@@ -3553,7 +3826,8 @@ impl Render for ScrollApp {
         } else {
             div().into_any_element()
         };
-        let outline_present = self.outline_visible && self.active_tab.is_some();
+        let outline_present =
+            self.outline_visible && self.active_tab().is_some_and(Tab::is_markdown);
         let outline_progress = if self.active_tab.is_none() {
             self.outline_motion = Default::default();
             0.0
@@ -3679,6 +3953,57 @@ fn install_window_close_handler(window: &mut Window, cx: &App, view: Entity<Scro
     window.on_window_should_close(cx, move |_, cx| {
         view.update(cx, |app, cx| app.on_window_should_close(cx))
     });
+}
+
+fn image_format(path: &Path) -> Option<ImageFormat> {
+    match path
+        .extension()
+        .and_then(|extension| extension.to_str())?
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "png" => Some(ImageFormat::Png),
+        "jpg" | "jpeg" | "jpe" | "jfif" => Some(ImageFormat::Jpeg),
+        "webp" => Some(ImageFormat::Webp),
+        "gif" => Some(ImageFormat::Gif),
+        "svg" => Some(ImageFormat::Svg),
+        "bmp" => Some(ImageFormat::Bmp),
+        "tif" | "tiff" => Some(ImageFormat::Tiff),
+        "ico" => Some(ImageFormat::Ico),
+        "pbm" | "ppm" | "pgm" | "pnm" => Some(ImageFormat::Pnm),
+        _ => None,
+    }
+}
+
+fn image_dimensions(path: &Path) -> Option<(u32, u32)> {
+    use image::ImageDecoder as _;
+
+    let reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    let decoder = reader.into_decoder().ok()?;
+    let (width, height) = decoder.dimensions();
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+fn scaled_image_size(
+    dimensions: Option<(u32, u32)>,
+    max_width: f32,
+    max_height: f32,
+) -> Option<(f32, f32)> {
+    let (width, height) = dimensions?;
+    let width = width as f32;
+    let height = height as f32;
+    let scale = (max_width / width).min(max_height / height).min(1.0);
+    Some((width * scale, height * scale))
+}
+
+fn file_fingerprint(path: &Path) -> (Option<SystemTime>, u64) {
+    match std::fs::metadata(path) {
+        Ok(metadata) => (metadata.modified().ok(), metadata.len()),
+        Err(_) => (None, 0),
+    }
 }
 
 fn bind_keys(cx: &mut App) {
@@ -3857,6 +4182,9 @@ mod tests {
             .unwrap();
             std::fs::write(root.join("beta.md"), "# Beta\n\nSecond document.\n").unwrap();
             std::fs::write(root.join("notes").join("nested.md"), "# Nested\n").unwrap();
+            image::RgbaImage::from_pixel(32, 16, image::Rgba([32, 64, 96, 255]))
+                .save(root.join("photo.png"))
+                .unwrap();
             let long = (1..=40)
                 .map(|index| format!("Paragraph {index}."))
                 .collect::<Vec<_>>()
@@ -3970,9 +4298,9 @@ mod tests {
                 state.set_source("Edited paragraph.\n", cx).unwrap();
             });
             app.sync_tab_source(0, cx);
-            assert!(app.tabs[0].doc.dirty());
+            assert!(app.tabs[0].dirty());
             app.save_tab(0, cx).unwrap();
-            assert!(!app.tabs[0].doc.dirty());
+            assert!(!app.tabs[0].dirty());
         });
 
         let saved = std::fs::read_to_string(path).unwrap();
@@ -4019,7 +4347,8 @@ mod tests {
             assert!(files[0].ends_with(".png"));
             assert!(
                 app.tabs[0]
-                    .doc
+                    .markdown()
+                    .unwrap()
                     .source
                     .contains(&format!("assets/{}", files[0]))
             );
@@ -4051,7 +4380,7 @@ mod tests {
             assert_eq!(app.active_tab, Some(1));
             app.request_close_tab(0, cx);
             assert_eq!(app.active_tab, Some(0));
-            assert_eq!(app.active_tab().unwrap().doc.title(), "beta.md");
+            assert_eq!(app.active_tab().unwrap().title(), "beta.md");
         });
     }
 
@@ -4109,7 +4438,12 @@ mod tests {
                 },
                 cx,
             );
-            let block = app.active_tab().unwrap().doc.block_index_for_line(line);
+            let block = app
+                .active_tab()
+                .unwrap()
+                .markdown()
+                .unwrap()
+                .block_index_for_line(line);
             assert!(block.is_some());
             assert_eq!(app.pending_reveal, block.map(|block| (0, block, true)));
             assert!(app.palette.is_none());
@@ -4123,11 +4457,10 @@ mod tests {
     }
 
     #[::gpui::test]
-    fn directory_collapse_hides_and_restores_descendants(cx: &mut TestAppContext) {
+    fn loaded_workspace_starts_collapsed_and_toggles_directories(cx: &mut TestAppContext) {
         let fixture = Fixture::new(cx);
         let notes = fixture.root.join("notes");
         fixture.update(cx, |app, _, cx| {
-            app.toggle_directory(notes.clone(), cx);
             let workspace = app.workspace.as_ref().unwrap();
             let visible: Vec<_> = workspace
                 .visible_entries(&app.collapsed_dirs)
@@ -4135,7 +4468,16 @@ mod tests {
                 .collect();
             assert!(visible.contains(&"notes"));
             assert!(!visible.contains(&"nested.md"));
-            assert!(!visible.contains(&"deep"));
+
+            app.toggle_directory(notes.clone(), cx);
+            let visible: Vec<_> = app
+                .workspace
+                .as_ref()
+                .unwrap()
+                .visible_entries(&app.collapsed_dirs)
+                .map(|entry| entry.name.as_str())
+                .collect();
+            assert!(visible.contains(&"nested.md"));
 
             app.toggle_directory(notes, cx);
             let visible: Vec<_> = app
@@ -4145,7 +4487,42 @@ mod tests {
                 .visible_entries(&app.collapsed_dirs)
                 .map(|entry| entry.name.as_str())
                 .collect();
-            assert!(visible.contains(&"nested.md"));
+            assert!(!visible.contains(&"nested.md"));
+        });
+    }
+
+    #[::gpui::test]
+    fn image_files_are_listed_and_open_in_a_read_only_tab(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(cx);
+        let path = fixture.root.join("photo.png");
+        let original = std::fs::read(&path).unwrap();
+        fixture.update(cx, |app, _, _| {
+            let workspace = app.workspace.as_ref().unwrap();
+            assert!(
+                workspace
+                    .visible_entries(&app.collapsed_dirs)
+                    .any(|entry| { entry.name == "photo.png" && entry.is_image && !entry.is_dir })
+            );
+        });
+        fixture.update(cx, |app, window, cx| {
+            app.open_file(path.clone(), cx);
+            let tab = app.active_tab().unwrap();
+            assert!(tab.image().is_some());
+            assert!(!tab.dirty());
+            app.save_tab(0, cx).unwrap();
+            app.toggle_source_mode(window, cx);
+            assert_eq!(app.tabs[0].view, TabView::Wysiwyg);
+        });
+        fixture.render(cx);
+        cx.run_until_parked();
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        image::RgbaImage::from_pixel(48, 24, image::Rgba([96, 32, 16, 255]))
+            .save(&path)
+            .unwrap();
+        fixture.update(cx, |app, _, cx| {
+            app.handle_file_event(&path, cx);
+            assert_eq!(app.tabs[0].image().unwrap().dimensions, Some((48, 24)));
+            assert_eq!(app.status, app.t("app.external_reload"));
         });
     }
 
@@ -4176,7 +4553,7 @@ mod tests {
         let path = fixture.root.join("long.md");
         let last = fixture.update(cx, |app, _, cx| {
             app.open_file(path, cx);
-            app.tabs[0].doc.blocks.len() - 1
+            app.tabs[0].markdown().unwrap().blocks.len() - 1
         });
         fixture.render(cx);
         let (selection, scroll) = fixture.update(cx, |app, _, cx| {
@@ -4206,7 +4583,8 @@ mod tests {
         let end_index = fixture.update(cx, |app, _, cx| {
             app.open_file(path, cx);
             app.tabs[0]
-                .doc
+                .markdown()
+                .unwrap()
                 .outline()
                 .into_iter()
                 .find(|(_, title, _)| title == "End")
@@ -4287,7 +4665,8 @@ mod tests {
         let end_index = fixture.update(cx, |app, _, cx| {
             app.open_file(path, cx);
             app.tabs[0]
-                .doc
+                .markdown()
+                .unwrap()
                 .outline()
                 .into_iter()
                 .find(|(_, title, _)| title == "End")
@@ -4340,7 +4719,11 @@ mod tests {
         let path = fixture.root.join("alpha.md");
         fixture.update(cx, |app, _, cx| {
             app.open_file(path.clone(), cx);
-            app.tabs[0].doc.source.push_str("\nUnsaved.\n");
+            app.tabs[0]
+                .markdown_mut()
+                .unwrap()
+                .source
+                .push_str("\nUnsaved.\n");
         });
 
         let mut visual = VisualTestContext::from_window(fixture.window.into(), cx);
@@ -4349,7 +4732,7 @@ mod tests {
             .window
             .update(&mut visual, |app, _, _| {
                 assert_eq!(app.pending_close, Some(PendingClose::Quit));
-                assert!(app.tabs[0].doc.dirty());
+                assert!(app.tabs[0].dirty());
             })
             .unwrap();
 
@@ -4388,7 +4771,11 @@ mod tests {
             .window
             .update(&mut visual, |app, _, cx| {
                 app.open_file(path, cx);
-                app.tabs[0].doc.source.push_str("\nDiscard me.\n");
+                app.tabs[0]
+                    .markdown_mut()
+                    .unwrap()
+                    .source
+                    .push_str("\nDiscard me.\n");
                 app.request_close_tab(0, cx);
             })
             .unwrap();
@@ -4413,7 +4800,11 @@ mod tests {
         std::fs::write(&path, "# Failure\n").unwrap();
         fixture.update(cx, |app, _, cx| {
             app.open_file(path.clone(), cx);
-            app.tabs[0].doc.source.push_str("\nDirty.\n");
+            app.tabs[0]
+                .markdown_mut()
+                .unwrap()
+                .source
+                .push_str("\nDirty.\n");
             std::fs::remove_file(&path).unwrap();
             std::fs::create_dir(&path).unwrap();
             app.request_close_tab(0, cx);
@@ -4440,13 +4831,23 @@ mod tests {
         .unwrap();
         fixture.update(cx, |app, _, cx| {
             app.handle_file_event(&path, cx);
-            assert!(app.tabs[0].doc.source.contains("Changed on disk."));
+            assert!(
+                app.tabs[0]
+                    .markdown()
+                    .unwrap()
+                    .source
+                    .contains("Changed on disk.")
+            );
             assert!(app.conflict_tab.is_none());
             assert_eq!(app.status, app.t("app.external_reload"));
         });
 
         fixture.update(cx, |app, _, _| {
-            app.tabs[0].doc.source.push_str("\nLocal edit.\n");
+            app.tabs[0]
+                .markdown_mut()
+                .unwrap()
+                .source
+                .push_str("\nLocal edit.\n");
         });
         std::fs::write(
             &path,
@@ -4472,7 +4873,13 @@ mod tests {
                 state.set_value("# Changed\n\nFrom source.\n", window, cx);
             });
             app.sync_tab_source(0, cx);
-            assert!(app.tabs[0].doc.source.contains("From source."));
+            assert!(
+                app.tabs[0]
+                    .markdown()
+                    .unwrap()
+                    .source
+                    .contains("From source.")
+            );
         });
         fixture.render(cx);
         fixture.update(cx, |app, window, cx| {
@@ -4514,7 +4921,7 @@ mod tests {
         });
         cx.run_until_parked();
         fixture.update(cx, |app, _, _| {
-            assert!(app.tabs[0].doc.source.contains("$y$"));
+            assert!(app.tabs[0].markdown().unwrap().source.contains("$y$"));
         });
     }
 
@@ -4555,11 +4962,21 @@ mod tests {
         let path = fixture.root.join("alpha.md");
         fixture.update(cx, |app, _, cx| {
             app.open_file(path.clone(), cx);
-            app.tabs[0].doc.source.push_str("\nSaved locally.\n");
+            app.tabs[0]
+                .markdown_mut()
+                .unwrap()
+                .source
+                .push_str("\nSaved locally.\n");
             app.save_tab(0, cx).unwrap();
             app.handle_file_event(&path, cx);
             assert!(app.conflict_tab.is_none());
-            assert!(app.tabs[0].doc.source.ends_with("Saved locally.\n"));
+            assert!(
+                app.tabs[0]
+                    .markdown()
+                    .unwrap()
+                    .source
+                    .ends_with("Saved locally.\n")
+            );
         });
     }
 

@@ -15,6 +15,7 @@ anyhow.workspace = true
 dirs.workspace = true
 gpui-kit.workspace = true
 gpui-kit-markdown-editor = "0.3.1"
+image.workspace = true
 notify.workspace = true
 open.workspace = true
 scroll-core = { path = "../scroll-core" }
@@ -27,5 +28,4 @@ embed-resource = "3.0"
 
 [dev-dependencies]
 gpui-pre = { version = "=0.3.12", features = ["test-support"] }
-image.workspace = true
 tempfile.workspace = true

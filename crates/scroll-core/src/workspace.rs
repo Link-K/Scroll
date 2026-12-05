@@ -14,12 +14,18 @@ const IGNORED: &[&str] = &[
 const MAX_DEPTH: usize = 12;
 const MAX_ENTRIES: usize = 20_000;
 
+const IMAGE_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "jpe", "jfif", "gif", "webp", "svg", "bmp", "tif", "tiff", "ico", "pbm",
+    "ppm", "pgm", "pnm",
+];
+
 #[derive(Debug, Clone)]
 pub struct FileEntry {
     pub path: PathBuf,
     pub name: String,
     pub depth: usize,
     pub is_dir: bool,
+    pub is_image: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -54,6 +60,12 @@ impl Workspace {
     }
 
     pub fn markdown_files(&self) -> impl Iterator<Item = &FileEntry> {
+        self.entries
+            .iter()
+            .filter(|entry| !entry.is_dir && is_markdown(&entry.path))
+    }
+
+    pub fn openable_files(&self) -> impl Iterator<Item = &FileEntry> {
         self.entries.iter().filter(|entry| !entry.is_dir)
     }
 
@@ -169,10 +181,12 @@ impl Scan {
                     name,
                     depth,
                     is_dir: true,
+                    is_image: false,
                 });
                 self.visit(&path, depth + 1);
-            } else if file_type.is_file() && is_markdown(&path) {
+            } else if file_type.is_file() && (is_markdown(&path) || is_image(&path)) {
                 self.entries.push(FileEntry {
+                    is_image: is_image(&path),
                     path,
                     name,
                     depth,
@@ -191,14 +205,26 @@ pub fn is_markdown(path: &Path) -> bool {
         })
 }
 
+pub fn is_image(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            IMAGE_EXTENSIONS
+                .iter()
+                .any(|candidate| extension.eq_ignore_ascii_case(candidate))
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn scans_markdown_and_skips_ignored_directories() {
+    fn scans_markdown_and_images_and_skips_ignored_directories() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("b.md"), "# B").unwrap();
+        std::fs::write(dir.path().join("photo.PNG"), b"not decoded by the scanner").unwrap();
+        std::fs::write(dir.path().join("diagram.svg"), "<svg/>").unwrap();
         std::fs::write(dir.path().join("ignore.txt"), "x").unwrap();
         std::fs::create_dir(dir.path().join("target")).unwrap();
         std::fs::write(dir.path().join("target").join("hidden.md"), "# H").unwrap();
@@ -208,6 +234,15 @@ mod tests {
             .map(|entry| entry.name.as_str())
             .collect();
         assert_eq!(files, vec!["b.md"]);
+
+        let openable: Vec<_> = workspace
+            .openable_files()
+            .map(|entry| (entry.name.as_str(), entry.is_image))
+            .collect();
+        assert_eq!(
+            openable,
+            vec![("b.md", false), ("diagram.svg", true), ("photo.PNG", true)]
+        );
     }
 
     #[test]
