@@ -3,6 +3,24 @@
 All notable changes to Scroll are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## 0.6.0 - 2026-12-20
+
+### Changed
+
+- Redesigned the desktop shell around a studio layout: a dark icon rail, a
+  workspace library sidebar, a document top bar for mode, search, and export
+  actions, pill-style tabs, a 256px inspector with outline, reading progress,
+  and document info, and a compact status bar with save state, counts, format,
+  language, and file-watcher status.
+- The empty editor now offers open-folder and new-note actions, and source
+  mode renders in a bordered code panel.
+- Image files use a gallery icon across the tree, tabs, and quick open.
+
+### Fixed
+
+- Icons that were not part of the bundled asset set no longer render blank; a
+  UI test now covers the asset icons used by the shell.
+
 ## 0.5.0 - 2026-12-05
 
 ### Added
