@@ -66,11 +66,3 @@ jobs:
           $source = (Resolve-Path "dist\Scroll-$env:SCROLL_VERSION-windows-x64").Path
           & $iscc "/DMyVersion=$env:SCROLL_VERSION" "/DSourceDir=$source" "installer\Scroll.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v6
-        with:
-          name: Scroll-windows-x64
-          path: |
-            dist/Scroll-*-windows-x64.zip
-            dist/installer/Scroll-*-windows-x64-setup.exe

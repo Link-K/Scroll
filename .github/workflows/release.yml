@@ -119,14 +119,6 @@ jobs:
             throw "Uninstall left the install directory behind."
           }
 
-      - name: Upload workflow artifacts
-        uses: actions/upload-artifact@v6
-        with:
-          name: Scroll-${{ env.SCROLL_VERSION }}-windows-x64
-          path: |
-            dist/Scroll-*-windows-x64.zip
-            dist/installer/Scroll-*-windows-x64-setup.exe
-
       - name: Publish GitHub Release
         if: github.ref_type == 'tag'
         shell: pwsh

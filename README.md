@@ -100,8 +100,8 @@ iscc /DMyVersion=0.6.0 `
   installer\Scroll.iss
 ```
 
-CI installs Inno Setup automatically and publishes both artifacts from a `v*`
-tag.
+CI installs Inno Setup automatically and attaches both the portable ZIP and the
+installer to the GitHub Release from a `v*` tag.
 
 ## Project Layout
 
