@@ -18,7 +18,7 @@ use markdown_editor::{
     PasteRequest,
 };
 use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
-use scroll_core::document::{MarkdownDocument, parse_blocks};
+use scroll_core::document::{BlockKind, MarkdownDocument, parse_blocks};
 use scroll_core::export;
 use scroll_core::{FileEntry, Locale, Settings, ThemePreference, Workspace, is_image, tr};
 
@@ -238,42 +238,94 @@ struct FileWatcher {
 }
 
 struct Colors {
+    /// Window shell behind the panels.
     app_bg: Hsla,
+    /// Dark icon rail on the far left.
+    rail: Hsla,
+    rail_hover: Hsla,
+    rail_active: Hsla,
+    rail_text: Hsla,
+    rail_text_active: Hsla,
+    rail_separator: Hsla,
+    /// Panels: file tree, tabs, inspector, status bar, controls.
     sidebar: Hsla,
+    tab_bar: Hsla,
+    control_bg: Hsla,
+    row_hover: Hsla,
+    /// Document paper surface.
     paper: Hsla,
     text: Hsla,
+    text_secondary: Hsla,
     muted: Hsla,
+    faint: Hsla,
     border: Hsla,
+    border_strong: Hsla,
     accent: Hsla,
+    accent_deep: Hsla,
     accent_soft: Hsla,
+    good: Hsla,
 }
 
 impl Colors {
     fn new(dark: bool) -> Self {
         if dark {
             Self {
-                app_bg: rgb(0x11100f).into(),
-                sidebar: rgb(0x171513).into(),
-                paper: rgb(0x1d1a17).into(),
-                text: rgb(0xede8e1).into(),
-                muted: rgb(0x9a9288).into(),
-                border: rgb(0x302b26).into(),
-                accent: rgb(0xe08a5f).into(),
-                accent_soft: rgba(0xe08a5f33).into(),
+                app_bg: rgb(0x111318).into(),
+                rail: rgb(0x0b0d11).into(),
+                rail_hover: rgb(0x1b202a).into(),
+                rail_active: rgb(0x1c2330).into(),
+                rail_text: rgb(0x6f7a8c).into(),
+                rail_text_active: rgb(0xf4f6fa).into(),
+                rail_separator: rgb(0x1d222b).into(),
+                sidebar: rgb(0x15171d).into(),
+                tab_bar: rgb(0x171920).into(),
+                control_bg: rgb(0x222630).into(),
+                row_hover: rgb(0x20242d).into(),
+                paper: rgb(0x1a1d24).into(),
+                text: rgb(0xe7eaf1).into(),
+                text_secondary: rgb(0xc3c9d6).into(),
+                muted: rgb(0x8d97a8).into(),
+                faint: rgb(0x616b7c).into(),
+                border: rgb(0x272c36).into(),
+                border_strong: rgb(0x333a47).into(),
+                accent: rgb(0x6b8cff).into(),
+                accent_deep: rgb(0x9db0ff).into(),
+                accent_soft: rgba(0x6b8cff2e).into(),
+                good: rgb(0x3fbf94).into(),
             }
         } else {
             Self {
-                app_bg: rgb(0xf4f1eb).into(),
-                sidebar: rgb(0xeee9e1).into(),
-                paper: rgb(0xfffdf8).into(),
-                text: rgb(0x24211d).into(),
-                muted: rgb(0x756d63).into(),
-                border: rgb(0xded7cb).into(),
-                accent: rgb(0xb85c38).into(),
-                accent_soft: rgba(0xb85c3826).into(),
+                app_bg: rgb(0xf3f4f7).into(),
+                rail: rgb(0x14161b).into(),
+                rail_hover: rgb(0x2a2f38).into(),
+                rail_active: rgb(0x232a36).into(),
+                rail_text: rgb(0x7c8595).into(),
+                rail_text_active: rgb(0xffffff).into(),
+                rail_separator: rgb(0x262b34).into(),
+                sidebar: rgb(0xf8f9fb).into(),
+                tab_bar: rgb(0xf7f8fa).into(),
+                control_bg: rgb(0xf1f3f7).into(),
+                row_hover: rgb(0xeef1f6).into(),
+                paper: rgb(0xffffff).into(),
+                text: rgb(0x15171d).into(),
+                text_secondary: rgb(0x333944).into(),
+                muted: rgb(0x657080).into(),
+                faint: rgb(0x98a1ae).into(),
+                border: rgb(0xe4e7ed).into(),
+                border_strong: rgb(0xd6dae2).into(),
+                accent: rgb(0x2f5bea).into(),
+                accent_deep: rgb(0x2148c9).into(),
+                accent_soft: rgb(0xebf0ff).into(),
+                good: rgb(0x12805c).into(),
             }
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InspectorTab {
+    Outline,
+    Info,
 }
 
 struct ScrollApp {
@@ -306,6 +358,8 @@ struct ScrollApp {
     markdown_extensions: gpui_kit::base::text::MarkdownExtensions,
     sidebar_motion: gpui_kit::base::motion::TransitionState<f32>,
     outline_motion: gpui_kit::base::motion::TransitionState<f32>,
+    inspector_tab: InspectorTab,
+    active_outline: Option<usize>,
 }
 
 impl ScrollApp {
@@ -358,6 +412,8 @@ impl ScrollApp {
             markdown_extensions,
             sidebar_motion: Default::default(),
             outline_motion: Default::default(),
+            inspector_tab: InspectorTab::Outline,
+            active_outline: None,
         };
 
         app.start_file_watch_loop(cx);
@@ -787,6 +843,7 @@ impl ScrollApp {
     fn open_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.atom_editor = None;
         self.link_editor = None;
+        self.active_outline = None;
         if let Some(index) = self.tabs.iter().position(|tab| tab.path() == path) {
             self.active_tab = Some(index);
             self.pending_reveal = None;
@@ -1249,6 +1306,7 @@ impl ScrollApp {
             return;
         }
         self.pending_reveal = Some((tab_index, index, select));
+        self.active_outline = Some(index);
         cx.notify();
     }
 
@@ -1512,6 +1570,16 @@ impl ScrollApp {
         self.workspace
             .as_ref()
             .map(|workspace| workspace.root.join("assets"))
+    }
+
+    fn set_tab_view(&mut self, target: TabView, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.active_tab else {
+            return;
+        };
+        if !self.tabs[index].is_markdown() || self.tabs[index].view == target {
+            return;
+        }
+        self.toggle_source_mode(window, cx);
     }
 
     fn toggle_source_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2137,8 +2205,157 @@ impl ScrollApp {
         self.toggle_source_mode(window, cx);
     }
 
+    fn rail_button(
+        &self,
+        id: &'static str,
+        icon: AssetIconName,
+        active: bool,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        let colors = self.colors(cx);
+        let background = if active {
+            colors.rail_active
+        } else {
+            colors.rail_hover.opacity(0.0)
+        };
+        let foreground = if active {
+            colors.rail_text_active
+        } else {
+            colors.rail_text
+        };
+        let hover_background = if active {
+            colors.rail_active
+        } else {
+            colors.rail_hover
+        };
+        let hover_foreground = colors.rail_text_active;
+        div()
+            .id(id)
+            .size(px(36.))
+            .mb(px(4.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(9.))
+            .bg(background)
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover_background).text_color(hover_foreground))
+            .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
+            .child(Icon::new(icon).with_size(px(17.)).text_color(foreground))
+            .into_any_element()
+    }
+
+    fn render_rail(&self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = self.colors(cx);
+        let search_active = self
+            .palette
+            .as_ref()
+            .is_some_and(|palette| palette.kind == PaletteKind::Search && !palette.closing);
+        let avatar = self
+            .workspace
+            .as_ref()
+            .and_then(|workspace| workspace.root.file_name())
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.chars().find(|character| !character.is_whitespace()))
+            .map(|character| character.to_uppercase().to_string())
+            .unwrap_or_else(|| "S".to_string());
+        div()
+            .w(px(56.))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .pt(px(12.))
+            .pb(px(10.))
+            .bg(colors.rail)
+            .child(
+                div()
+                    .size(px(36.))
+                    .mb(px(12.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(9.))
+                    .bg(colors.rail_active)
+                    .child(brand_image(22.0)),
+            )
+            .child(self.rail_button(
+                "rail-notes",
+                AssetIconName::BookOpen,
+                self.sidebar_visible,
+                cx,
+                |this, _, cx| {
+                    this.sidebar_visible = !this.sidebar_visible;
+                    cx.notify();
+                },
+            ))
+            .child(self.rail_button(
+                "rail-search",
+                AssetIconName::Search,
+                search_active,
+                cx,
+                |this, window, cx| this.open_palette(PaletteKind::Search, window, cx),
+            ))
+            .child(self.rail_button(
+                "rail-outline",
+                AssetIconName::PanelRight,
+                self.outline_visible,
+                cx,
+                |this, _, cx| {
+                    this.outline_visible = !this.outline_visible;
+                    cx.notify();
+                },
+            ))
+            .child(self.rail_button(
+                "rail-export",
+                AssetIconName::ArrowDown,
+                false,
+                cx,
+                |this, _, cx| this.export_html(cx),
+            ))
+            .child(
+                div()
+                    .w(px(24.))
+                    .h(px(1.))
+                    .my(px(8.))
+                    .bg(colors.rail_separator),
+            )
+            .child(self.rail_button(
+                "rail-refresh",
+                AssetIconName::RefreshCw,
+                false,
+                cx,
+                |this, _, cx| this.refresh_workspace(cx),
+            ))
+            .child(div().flex_1())
+            .child(self.rail_button(
+                "rail-settings",
+                AssetIconName::Settings,
+                self.settings_open,
+                cx,
+                |this, _, cx| this.open_settings(cx),
+            ))
+            .child(
+                div()
+                    .mt(px(6.))
+                    .size(px(30.))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(colors.rail_active)
+                    .text_size(px(10.5))
+                    .text_color(colors.rail_text)
+                    .child(avatar),
+            )
+            .into_any_element()
+    }
+
     fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = self.colors(cx);
+        let accent_hover = colors.accent_deep;
         let workspace_name = self
             .workspace
             .as_ref()
@@ -2146,6 +2363,11 @@ impl ScrollApp {
             .and_then(|name| name.to_str())
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| self.t("app.workspace"));
+        let file_count = self
+            .workspace
+            .as_ref()
+            .map(|workspace| workspace.openable_files().count())
+            .unwrap_or(0);
 
         let mut entries: Vec<AnyElement> = Vec::new();
         if let Some(workspace) = self.workspace.as_ref() {
@@ -2155,8 +2377,9 @@ impl ScrollApp {
         }
 
         div()
-            .w(px(248.))
+            .w(px(234.))
             .h_full()
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .bg(colors.sidebar)
@@ -2164,93 +2387,183 @@ impl ScrollApp {
             .border_color(colors.border)
             .child(
                 div()
-                    .h(px(52.))
-                    .px_4()
+                    .h(px(50.))
+                    .flex_shrink_0()
+                    .px(px(14.))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .border_b_1()
-                    .border_color(colors.border)
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(brand_image(22.0))
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_weight(FontWeight::BOLD)
-                                    .child("Scroll"),
-                            ),
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors.text)
+                            .child(self.t("app.library")),
                     )
                     .child(
-                        Button::new("sidebar-new")
-                            .icon(IconName::Plus)
-                            .ghost()
-                            .small()
-                            .tooltip(self.t("app.new_note"))
-                            .accessibility_label(self.t("app.new_note"))
-                            .on_click(cx.listener(|this, _, _, cx| this.new_note(cx))),
+                        div()
+                            .id("sidebar-collapse")
+                            .size(px(24.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(colors.row_hover))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sidebar_visible = !this.sidebar_visible;
+                                cx.notify();
+                            }))
+                            .child(
+                                Icon::new(AssetIconName::PanelLeftClose)
+                                    .with_size(px(14.))
+                                    .text_color(colors.faint),
+                            ),
                     ),
             )
             .child(
                 div()
-                    .px_3()
-                    .py_3()
+                    .id("workspace-switch")
+                    .mx(px(10.))
+                    .mb(px(10.))
+                    .h(px(32.))
+                    .px(px(10.))
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .gap(px(8.))
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.paper)
+                    .cursor_pointer()
+                    .hover(|style| style.border_color(colors.border_strong))
+                    .on_click(cx.listener(|this, _, _, cx| this.choose_workspace(cx)))
+                    .child(
+                        Icon::new(AssetIconName::Folder)
+                            .with_size(px(13.))
+                            .text_color(colors.faint),
+                    )
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(colors.muted)
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(colors.text_secondary)
                             .child(workspace_name),
                     )
                     .child(
-                        Button::new("sidebar-refresh")
-                            .icon(IconName::RefreshCw)
-                            .ghost()
-                            .compact()
-                            .tooltip(self.t("app.refresh"))
-                            .accessibility_label(self.t("app.refresh"))
-                            .on_click(cx.listener(|this, _, _, cx| this.refresh_workspace(cx))),
+                        Icon::new(AssetIconName::ChevronDown)
+                            .with_size(px(12.))
+                            .text_color(colors.faint),
                     ),
+            )
+            .child(
+                div()
+                    .id("sidebar-new")
+                    .mx(px(10.))
+                    .mb(px(12.))
+                    .h(px(30.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(7.))
+                    .rounded(px(7.))
+                    .bg(colors.accent)
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(colors.rail_text_active)
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(accent_hover))
+                    .on_click(cx.listener(|this, _, _, cx| this.new_note(cx)))
+                    .child(
+                        Icon::new(AssetIconName::Plus)
+                            .with_size(px(13.))
+                            .text_color(colors.rail_text_active),
+                    )
+                    .child(self.t("app.new_note")),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .pt(px(4.))
+                    .pb(px(8.))
+                    .px(px(16.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_size(px(9.5))
+                    .text_color(colors.faint)
+                    .child(self.t("app.files"))
+                    .child(div().flex_1().h(px(1.)).bg(colors.border))
+                    .child(file_count.to_string()),
             )
             .child(
                 div()
                     .id("file-list")
                     .flex_1()
+                    .min_h_0()
                     .overflow_y_scroll()
-                    .px_2()
+                    .px(px(8.))
+                    .pb(px(4.))
+                    .when(self.workspace.is_none(), |this| {
+                        this.child(
+                            div()
+                                .px(px(8.))
+                                .py(px(16.))
+                                .text_size(px(11.5))
+                                .text_color(colors.faint)
+                                .child(self.t("app.no_workspace")),
+                        )
+                    })
                     .children(entries),
             )
             .child(
                 div()
-                    .p_3()
+                    .flex_shrink_0()
+                    .p(px(8.))
                     .border_t_1()
                     .border_color(colors.border)
                     .flex()
-                    .gap_1()
+                    .gap(px(2.))
                     .child(
-                        Button::new("sidebar-open")
-                            .label(self.t("app.open_folder"))
-                            .icon(IconName::FolderOpen)
-                            .ghost()
-                            .small()
-                            .on_click(cx.listener(|this, _, _, cx| this.choose_workspace(cx))),
+                        div()
+                            .id("sidebar-open")
+                            .flex_1()
+                            .h(px(28.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(7.))
+                            .rounded(px(6.))
+                            .text_size(px(11.5))
+                            .text_color(colors.muted)
+                            .cursor_pointer()
+                            .hover(|style| style.bg(colors.row_hover).text_color(colors.text))
+                            .on_click(cx.listener(|this, _, _, cx| this.choose_workspace(cx)))
+                            .child(
+                                Icon::new(AssetIconName::FolderOpen)
+                                    .with_size(px(13.))
+                                    .text_color(colors.muted),
+                            )
+                            .child(self.t("app.open_folder")),
                     )
                     .child(
-                        Button::new("sidebar-settings")
-                            .icon(IconName::Settings)
-                            .ghost()
-                            .small()
-                            .tooltip(self.t("app.settings"))
-                            .accessibility_label(self.t("app.settings"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_settings(cx);
-                            })),
+                        div()
+                            .id("sidebar-refresh")
+                            .size(px(28.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(colors.row_hover))
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh_workspace(cx)))
+                            .child(
+                                Icon::new(AssetIconName::RefreshCw)
+                                    .with_size(px(13.))
+                                    .text_color(colors.muted),
+                            ),
                     ),
             )
             .into_any_element()
@@ -2269,6 +2582,28 @@ impl ScrollApp {
         let active = self
             .active_tab()
             .is_some_and(|tab| tab.path() == entry.path);
+        let dirty = !is_dir
+            && self
+                .tabs
+                .iter()
+                .find(|tab| tab.path() == entry.path)
+                .is_some_and(Tab::dirty);
+        let child_count = if is_dir {
+            self.workspace
+                .as_ref()
+                .map(|workspace| {
+                    workspace
+                        .entries
+                        .iter()
+                        .filter(|candidate| {
+                            !candidate.is_dir && candidate.path.starts_with(&entry.path)
+                        })
+                        .count()
+                })
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let path_key = entry.path.to_string_lossy().to_string();
         let background = gpui_kit::base::motion::transition(
             ("file-active", path_key.clone()),
@@ -2288,41 +2623,50 @@ impl ScrollApp {
             window,
             cx,
         );
-        let file_icon = if entry.is_image {
-            Icon::new(AssetIconName::FileImage)
-                .with_size(px(14.))
-                .text_color(colors.accent)
-        } else {
-            Icon::new(IconName::FileText)
-                .with_size(px(14.))
-                .text_color(colors.accent)
-        };
+        let icon_color = if active { colors.accent } else { colors.faint };
         let entry_icon = if is_dir {
-            Icon::new(if collapsed {
-                IconName::FolderClosed
-            } else {
-                IconName::FolderOpen
-            })
-            .with_size(px(14.))
-            .text_color(colors.muted)
-            .into_any_element()
+            Icon::new(AssetIconName::Folder)
+                .with_size(px(13.))
+                .text_color(icon_color)
+                .into_any_element()
+        } else if entry.is_image {
+            Icon::new(AssetIconName::GalleryVerticalEnd)
+                .with_size(px(13.))
+                .text_color(icon_color)
+                .into_any_element()
         } else {
-            file_icon.into_any_element()
+            Icon::new(AssetIconName::FileText)
+                .with_size(px(13.))
+                .text_color(icon_color)
+                .into_any_element()
+        };
+        let text_color = if active {
+            colors.accent_deep
+        } else if is_dir {
+            colors.muted
+        } else {
+            colors.text_secondary
         };
         div()
             .id(ElementId::Name(
                 format!("file-{}", entry.path.to_string_lossy()).into(),
             ))
-            .h(px(29.))
-            .pl(px(8.0 + entry.depth as f32 * 14.0))
-            .pr_2()
+            .h(px(28.))
+            .pl(px(8.0 + entry.depth as f32 * 16.0))
+            .pr(px(8.))
             .flex()
             .items_center()
-            .gap_2()
-            .rounded_md()
+            .gap(px(7.))
+            .rounded(px(6.))
             .bg(background)
-            .hover(|style| style.bg(colors.accent_soft))
             .cursor_pointer()
+            .hover(|style| {
+                if active {
+                    style.bg(colors.accent_soft)
+                } else {
+                    style.bg(colors.row_hover)
+                }
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 if is_dir {
                     this.toggle_directory(path.clone(), cx);
@@ -2330,29 +2674,47 @@ impl ScrollApp {
                     this.open_file(path.clone(), cx);
                 }
             }))
-            .child(
-                div()
-                    .size(px(14.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(is_dir, |this| {
-                        this.child(
-                            Icon::new(IconName::ChevronRight)
-                                .with_size(px(13.))
-                                .text_color(colors.muted)
+            .when(is_dir, |this| {
+                this.child(
+                    div()
+                        .w(px(10.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Icon::new(AssetIconName::ChevronRight)
+                                .with_size(px(10.))
+                                .text_color(colors.faint)
                                 .rotate(radians(std::f32::consts::FRAC_PI_2 * chevron_turn)),
-                        )
-                    }),
-            )
+                        ),
+                )
+            })
             .child(entry_icon)
             .child(
                 div()
-                    .text_sm()
+                    .flex_1()
+                    .min_w_0()
                     .truncate()
-                    .text_color(if is_dir { colors.muted } else { colors.text })
+                    .text_size(px(if is_dir { 12.0 } else { 12.5 }))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(text_color)
                     .child(entry.name.clone()),
             )
+            .when(is_dir && child_count > 0, |this| {
+                this.child(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(colors.faint)
+                        .child(child_count.to_string()),
+                )
+            })
+            .when(dirty, |this| {
+                this.child(div().size(px(5.)).rounded_full().bg(colors.accent))
+            })
             .into_any_element()
     }
 
@@ -2361,63 +2723,66 @@ impl ScrollApp {
         let mut tabs = Vec::new();
         for (index, tab) in self.tabs.iter().enumerate() {
             let active = self.active_tab == Some(index);
-            let active_progress = gpui_kit::base::motion::transition(
-                (("tab", index), "active"),
-                if active { 1.0 } else { 0.0 },
-                ui_motion::fast_transition(),
-                window,
-                cx,
-            );
             let background = gpui_kit::base::motion::transition(
                 (("tab", index), "background"),
-                if active { colors.paper } else { colors.sidebar },
+                if active {
+                    colors.paper
+                } else {
+                    colors.paper.opacity(0.0)
+                },
                 ui_motion::fast_transition(),
                 window,
                 cx,
             );
             let icon_color = gpui_kit::base::motion::transition(
                 (("tab", index), "icon"),
-                if active { colors.accent } else { colors.muted },
+                if active { colors.accent } else { colors.faint },
                 ui_motion::fast_transition(),
                 window,
                 cx,
             );
             let tab_icon = if tab.is_markdown() {
-                Icon::new(IconName::FileText)
-                    .with_size(px(14.))
+                Icon::new(AssetIconName::FileText)
+                    .with_size(px(13.))
                     .text_color(icon_color)
             } else {
-                Icon::new(AssetIconName::FileImage)
-                    .with_size(px(14.))
+                Icon::new(AssetIconName::GalleryVerticalEnd)
+                    .with_size(px(13.))
                     .text_color(icon_color)
             };
+            let dirty = tab.dirty();
             tabs.push(
                 div()
                     .id(("tab", index))
-                    .relative()
-                    .h_full()
-                    .px_3()
+                    .h(px(26.))
+                    .px(px(10.))
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap(px(7.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(if active {
+                        colors.border
+                    } else {
+                        colors.border.opacity(0.0)
+                    })
                     .bg(background)
-                    .border_r_1()
-                    .border_color(colors.border)
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .right_0()
-                            .h(px(2.))
-                            .bg(colors.accent)
-                            .opacity(active_progress),
-                    )
+                    .text_size(px(12.))
+                    .text_color(if active { colors.text } else { colors.muted })
+                    .cursor_pointer()
+                    .hover(|style| {
+                        style.bg(if active {
+                            colors.paper
+                        } else {
+                            colors.row_hover
+                        })
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if index >= this.tabs.len() {
                             return;
                         }
                         this.active_tab = Some(index);
+                        this.active_outline = None;
                         this.atom_editor = None;
                         this.link_editor = None;
                         this.pending_reveal = None;
@@ -2426,34 +2791,69 @@ impl ScrollApp {
                     .child(tab_icon)
                     .child(
                         div()
-                            .text_sm()
-                            .max_w(px(160.))
+                            .max_w(px(140.))
                             .truncate()
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
                             .child(tab.title()),
                     )
+                    .when(dirty, |this| {
+                        this.child(div().size(px(5.)).rounded_full().bg(colors.accent))
+                    })
                     .child(
-                        Button::new(("tab-close", index))
-                            .icon(IconName::Close)
-                            .ghost()
-                            .compact()
+                        div()
+                            .id(("tab-close", index))
                             .debug_selector(move || format!("tab-close-{index}"))
-                            .tooltip(self.t("app.close_tab"))
-                            .accessibility_label(self.t("app.close_tab"))
+                            .size(px(16.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(colors.border))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.request_close_tab(index, cx)
-                            })),
+                                this.request_close_tab(index, cx);
+                            }))
+                            .child(
+                                Icon::new(AssetIconName::Close)
+                                    .with_size(px(10.))
+                                    .text_color(colors.faint),
+                            ),
                     ),
             );
         }
         div()
-            .h(px(38.))
+            .h(px(36.))
+            .flex_shrink_0()
             .flex()
             .items_center()
-            .bg(colors.sidebar)
+            .gap(px(4.))
+            .px(px(12.))
+            .bg(colors.tab_bar)
             .border_b_1()
             .border_color(colors.border)
             .children(tabs)
+            .child(
+                div()
+                    .id("tab-add")
+                    .size(px(24.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(colors.row_hover))
+                    .on_click(cx.listener(|this, _, _, cx| this.new_note(cx)))
+                    .child(
+                        Icon::new(AssetIconName::Plus)
+                            .with_size(px(12.))
+                            .text_color(colors.faint),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -2481,7 +2881,7 @@ impl ScrollApp {
                         .max_w(content_width)
                         .mx_auto()
                         .px(px(40.))
-                        .py_2()
+                        .pb(px(4.))
                         .child(MarkdownEditor::new(&editor).w_full().min_h(px(400.)))
                         .into_any_element()
                 }
@@ -2501,9 +2901,9 @@ impl ScrollApp {
             .bg(colors.paper)
             .text_size(px(self.settings.font_size))
             .line_height(px(self.settings.font_size * 1.8))
-            .child(div().h(px(24.)))
+            .child(div().h(px(34.)))
             .child(inner)
-            .child(div().h(px(80.)))
+            .child(div().h(px(60.)))
             .into_any_element()
     }
 
@@ -2544,19 +2944,19 @@ impl ScrollApp {
             .gap_3()
             .child(
                 div()
-                    .rounded_md()
+                    .rounded(px(8.))
                     .border_1()
                     .border_color(colors.border)
                     .bg(colors.app_bg)
-                    .p_2()
+                    .p(px(8.))
                     .child(image),
             )
             .child(
                 div()
                     .max_w_full()
                     .truncate()
-                    .text_xs()
-                    .text_color(colors.muted)
+                    .text_size(px(11.))
+                    .text_color(colors.faint)
                     .child(relative),
             )
             .into_any_element()
@@ -2583,49 +2983,69 @@ impl ScrollApp {
         if let Some(source) = reload {
             editor.update(cx, |state, cx| state.set_value(source, window, cx));
         }
+        let colors = self.colors(cx);
         let content_width = px(self.settings.content_width + 80.0);
         div()
             .w_full()
             .max_w(content_width)
             .mx_auto()
             .px(px(40.))
-            .py_2()
+            .pt(px(10.))
             .child(
-                Textarea::new(&editor)
-                    .appearance(false)
-                    .bordered(false)
-                    .w_full()
-                    .min_h(px(400.))
-                    .text_size(px(self.settings.font_size))
-                    .font_family(cx.theme().mono_font_family.clone()),
+                div()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.control_bg)
+                    .p(px(16.))
+                    .child(
+                        Textarea::new(&editor)
+                            .appearance(false)
+                            .bordered(false)
+                            .w_full()
+                            .min_h(px(400.))
+                            .text_size(px(self.settings.font_size * 0.88))
+                            .font_family(cx.theme().mono_font_family.clone()),
+                    ),
             )
             .into_any_element()
     }
 
     fn render_empty_editor(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = self.colors(cx);
-        let mut content = div()
+        let accent_hover = colors.accent_deep;
+        let content = div()
             .w_full()
-            .max_w(px(560.))
+            .max_w(px(520.))
             .mx_auto()
             .py(px(120.))
             .px_8()
             .flex()
             .flex_col()
             .items_center()
-            .gap_4()
-            .child(brand_image(64.0))
+            .gap_3()
             .child(
                 div()
-                    .text_2xl()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(colors.accent)
-                    .child("Scroll"),
+                    .size(px(60.))
+                    .rounded(px(14.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(colors.rail)
+                    .child(brand_image(36.0)),
             )
             .child(
                 div()
                     .text_2xl()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(colors.text)
+                    .child("Scroll"),
+            )
+            .child(
+                div()
+                    .text_lg()
                     .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(colors.text)
                     .child(self.t("app.welcome")),
             )
             .child(
@@ -2636,22 +3056,61 @@ impl ScrollApp {
                     .child(self.t("app.welcome_hint")),
             )
             .child(
-                Button::new("welcome-open")
-                    .label(self.t("app.open_folder"))
-                    .icon(IconName::FolderOpen)
-                    .primary()
-                    .on_click(cx.listener(|this, _, _, cx| this.choose_workspace(cx))),
+                div()
+                    .mt(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .id("welcome-open")
+                            .h(px(32.))
+                            .px(px(14.))
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .rounded(px(7.))
+                            .bg(colors.accent)
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors.rail_text_active)
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(accent_hover))
+                            .on_click(cx.listener(|this, _, _, cx| this.choose_workspace(cx)))
+                            .child(
+                                Icon::new(AssetIconName::FolderOpen)
+                                    .with_size(px(14.))
+                                    .text_color(colors.rail_text_active),
+                            )
+                            .child(self.t("app.open_folder")),
+                    )
+                    .when(self.workspace.is_some(), |this| {
+                        this.child(
+                            div()
+                                .id("welcome-new")
+                                .h(px(32.))
+                                .px(px(14.))
+                                .flex()
+                                .items_center()
+                                .gap(px(7.))
+                                .rounded(px(7.))
+                                .border_1()
+                                .border_color(colors.border)
+                                .bg(colors.paper)
+                                .text_size(px(12.5))
+                                .text_color(colors.text_secondary)
+                                .cursor_pointer()
+                                .hover(|style| style.bg(colors.row_hover))
+                                .on_click(cx.listener(|this, _, _, cx| this.new_note(cx)))
+                                .child(
+                                    Icon::new(AssetIconName::Plus)
+                                        .with_size(px(14.))
+                                        .text_color(colors.muted),
+                                )
+                                .child(self.t("app.new_note")),
+                        )
+                    }),
             );
-
-        if self.workspace.is_some() {
-            content = content.child(
-                Button::new("welcome-new")
-                    .label(self.t("app.new_note"))
-                    .icon(IconName::Plus)
-                    .ghost()
-                    .on_click(cx.listener(|this, _, _, cx| this.new_note(cx))),
-            );
-        }
 
         div()
             .flex_1()
@@ -2663,203 +3122,618 @@ impl ScrollApp {
             .into_any_element()
     }
 
+    fn inspector_tab_button(
+        &self,
+        tab: InspectorTab,
+        label: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = self.colors(cx);
+        let active = self.inspector_tab == tab;
+        div()
+            .id(match tab {
+                InspectorTab::Outline => "inspector-outline",
+                InspectorTab::Info => "inspector-info",
+            })
+            .relative()
+            .h_full()
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .text_size(px(11.5))
+            .font_weight(if active {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::NORMAL
+            })
+            .text_color(if active { colors.text } else { colors.faint })
+            .hover(|style| {
+                style.text_color(if active {
+                    colors.text
+                } else {
+                    colors.text_secondary
+                })
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.inspector_tab = tab;
+                cx.notify();
+            }))
+            .when(active, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .h(px(2.))
+                        .bg(colors.accent),
+                )
+            })
+            .child(label)
+            .into_any_element()
+    }
+
     fn render_outline(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = self.colors(cx);
-        let Some(tab) = self.active_tab() else {
-            return div().into_any_element();
-        };
-        let Some(document) = tab.markdown() else {
-            return div().into_any_element();
-        };
-        let mut items = Vec::new();
-        for (level, title, index) in document.outline() {
-            items.push(
+        let header = div()
+            .h(px(44.))
+            .flex_shrink_0()
+            .px(px(14.))
+            .flex()
+            .items_center()
+            .gap(px(18.))
+            .border_b_1()
+            .border_color(colors.border)
+            .child(self.inspector_tab_button(InspectorTab::Outline, self.t("app.outline"), cx))
+            .child(self.inspector_tab_button(InspectorTab::Info, self.t("app.doc_info"), cx));
+
+        let body: AnyElement = if let Some(tab) = self.active_tab()
+            && let Some(document) = tab.markdown()
+        {
+            let paragraphs = paragraph_count(document);
+            let words = document.word_count();
+            let characters = document.character_count();
+            let reading = document.reading_minutes();
+            let kv = |label: String, value: String| {
                 div()
-                    .id(("outline", index))
-                    .debug_selector(move || format!("outline-item-{index}"))
-                    .pl(px(8.0 + (level.saturating_sub(1)) as f32 * 12.0))
-                    .py_1()
-                    .text_sm()
-                    .cursor_pointer()
-                    .text_color(if level == 1 {
-                        colors.text
-                    } else {
-                        colors.muted
-                    })
-                    .hover(|style| style.text_color(colors.accent))
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.reveal_block(index, false, cx)),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .py(px(3.))
+                    .text_size(px(11.5))
+                    .text_color(colors.muted)
+                    .child(label)
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors.text_secondary)
+                            .child(value),
                     )
-                    .child(title),
-            );
-        }
+            };
+            match self.inspector_tab {
+                InspectorTab::Outline => {
+                    let outline = document.outline();
+                    let active_block = self
+                        .active_outline
+                        .or_else(|| outline.first().map(|(_, _, index)| *index));
+                    let rows: Vec<AnyElement> = outline
+                        .into_iter()
+                        .map(|(level, title, index)| {
+                            let is_active = active_block == Some(index);
+                            div()
+                                .id(("outline", index))
+                                .debug_selector(move || format!("outline-item-{index}"))
+                                .relative()
+                                .h(px(29.))
+                                .pl(px(12.0 + level.saturating_sub(1) as f32 * 12.0))
+                                .pr(px(9.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(6.))
+                                .bg(if is_active {
+                                    colors.accent_soft
+                                } else {
+                                    colors.accent_soft.opacity(0.0)
+                                })
+                                .text_size(px(if level == 1 { 12.0 } else { 11.5 }))
+                                .font_weight(if is_active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if is_active {
+                                    colors.accent_deep
+                                } else {
+                                    colors.muted
+                                })
+                                .cursor_pointer()
+                                .hover(|style| {
+                                    if is_active {
+                                        style.bg(colors.accent_soft).text_color(colors.accent_deep)
+                                    } else {
+                                        style.bg(colors.row_hover).text_color(colors.text)
+                                    }
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.reveal_block(index, false, cx)
+                                }))
+                                .when(is_active, |this| {
+                                    this.child(
+                                        div()
+                                            .absolute()
+                                            .left(px(4.))
+                                            .top(px(8.))
+                                            .bottom(px(8.))
+                                            .w(px(2.))
+                                            .rounded_full()
+                                            .bg(colors.accent),
+                                    )
+                                })
+                                .child(div().min_w_0().flex_1().truncate().child(title))
+                                .into_any_element()
+                        })
+                        .collect();
+                    let max_offset = f32::from(tab.scroll.max_offset().y);
+                    let offset = f32::from(tab.scroll.offset().y);
+                    let progress = if max_offset > 0.0 {
+                        (offset / max_offset).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let percent = (progress * 100.0).round() as i32;
+                    let card = div()
+                        .flex_shrink_0()
+                        .mx(px(12.))
+                        .mt(px(12.))
+                        .mb(px(12.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(colors.border)
+                        .bg(colors.paper)
+                        .p(px(12.))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .mb(px(9.))
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(colors.faint)
+                                .child(self.t("app.doc_info")),
+                        )
+                        .child(kv(self.t("app.word_count"), words.to_string()))
+                        .child(kv(self.t("app.characters"), characters.to_string()))
+                        .child(kv(self.t("app.paragraphs"), paragraphs.to_string()))
+                        .child(kv(
+                            self.t("app.reading_time"),
+                            format!("{} {}", reading, self.t("app.minutes")),
+                        ));
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .id("outline-list")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .px(px(8.))
+                                .py(px(12.))
+                                .when(rows.is_empty(), |this| {
+                                    this.child(
+                                        div()
+                                            .px(px(6.))
+                                            .py(px(8.))
+                                            .text_size(px(11.5))
+                                            .text_color(colors.faint)
+                                            .child(self.t("app.no_document")),
+                                    )
+                                })
+                                .children(rows),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .mx(px(14.))
+                                .pt(px(12.))
+                                .border_t_1()
+                                .border_color(colors.border)
+                                .child(
+                                    div()
+                                        .mb(px(6.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .text_size(px(10.5))
+                                        .text_color(colors.faint)
+                                        .child(self.t("app.reading_progress"))
+                                        .child(
+                                            div()
+                                                .text_color(colors.muted)
+                                                .child(format!("{percent}%")),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .h(px(2.))
+                                        .w_full()
+                                        .rounded_full()
+                                        .bg(colors.border)
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(relative(progress))
+                                                .rounded_full()
+                                                .bg(colors.accent)
+                                                .opacity(0.8),
+                                        ),
+                                ),
+                        )
+                        .child(card)
+                        .into_any_element()
+                }
+                InspectorTab::Info => {
+                    let relative_path = self
+                        .workspace
+                        .as_ref()
+                        .map(|workspace| workspace.relative(&document.path))
+                        .unwrap_or_else(|| document.title());
+                    let card = div()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(colors.border)
+                        .bg(colors.paper)
+                        .p(px(12.))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .mb(px(9.))
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(colors.faint)
+                                .child(self.t("app.doc_info")),
+                        )
+                        .child(kv(self.t("app.path"), relative_path))
+                        .child(kv(
+                            self.t("app.format"),
+                            self.t("app.markdown").to_uppercase(),
+                        ))
+                        .child(kv(
+                            self.t("app.lines"),
+                            document.source.lines().count().to_string(),
+                        ))
+                        .child(kv(self.t("app.paragraphs"), paragraphs.to_string()))
+                        .child(kv(self.t("app.word_count"), words.to_string()))
+                        .child(kv(self.t("app.characters"), characters.to_string()))
+                        .child(kv(
+                            self.t("app.reading_time"),
+                            format!("{} {}", reading, self.t("app.minutes")),
+                        ));
+                    div()
+                        .id("inspector-info-body")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .px(px(12.))
+                        .py(px(12.))
+                        .child(card)
+                        .into_any_element()
+                }
+            }
+        } else {
+            div()
+                .flex_1()
+                .px(px(16.))
+                .py(px(16.))
+                .text_size(px(11.5))
+                .text_color(colors.faint)
+                .child(self.t("app.no_document"))
+                .into_any_element()
+        };
+
         div()
-            .w(px(248.))
+            .w(px(256.))
             .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
             .bg(colors.sidebar)
             .border_l_1()
             .border_color(colors.border)
-            .child(
-                div()
-                    .h(px(44.))
-                    .px_4()
-                    .flex()
-                    .items_center()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(colors.muted)
-                    .child(self.t("app.outline")),
-            )
-            .child(
-                div()
-                    .id("outline-list")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .px_3()
-                    .pb_4()
-                    .children(items),
-            )
+            .child(header)
+            .child(body)
             .into_any_element()
     }
 
     fn render_topbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = self.colors(cx);
-        let title = self
-            .active_tab()
+        let active_tab = self.active_tab();
+        let markdown_active = active_tab.is_some_and(Tab::is_markdown);
+        let workspace_name = self
+            .workspace
+            .as_ref()
+            .and_then(|workspace| workspace.root.file_name())
+            .and_then(|name| name.to_str())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| self.t("app.workspace"));
+        let title = active_tab
             .map(Tab::title)
             .unwrap_or_else(|| self.t("app.name"));
-        let markdown_active = self.active_tab().is_some_and(Tab::is_markdown);
+        let parent = match (active_tab, self.workspace.as_ref()) {
+            (Some(tab), Some(workspace)) => {
+                let relative = workspace.relative(tab.path());
+                let parent = Path::new(&relative)
+                    .parent()
+                    .map(|path| path.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                if parent.is_empty() {
+                    workspace_name
+                } else {
+                    parent
+                }
+            }
+            _ => workspace_name,
+        };
+        let dirty = active_tab.is_some_and(Tab::dirty);
+        let current_view = active_tab.map(|tab| tab.view).unwrap_or(TabView::Wysiwyg);
+        let edit_active = current_view == TabView::Wysiwyg;
+        let source_active = current_view == TabView::Source;
+
         div()
-            .h(px(52.))
-            .px_4()
+            .h(px(48.))
+            .flex_shrink_0()
+            .px(px(18.))
             .flex()
             .items_center()
-            .gap_3()
+            .gap(px(12.))
             .bg(colors.paper)
             .border_b_1()
             .border_color(colors.border)
             .child(
-                Button::new("top-sidebar")
-                    .icon(if self.sidebar_visible {
-                        IconName::PanelLeftClose
-                    } else {
-                        IconName::PanelLeftOpen
-                    })
-                    .ghost()
-                    .small()
-                    .tooltip(self.t("app.toggle_sidebar"))
-                    .accessibility_label(self.t("app.toggle_sidebar"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.sidebar_visible = !this.sidebar_visible;
-                        cx.notify();
-                    })),
-            )
-            .child(
                 div()
                     .flex_1()
+                    .min_w_0()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .min_w_0()
+                    .gap(px(7.))
+                    .text_size(px(12.))
+                    .text_color(colors.faint)
+                    .child(div().truncate().child(parent))
+                    .child(div().text_color(colors.border_strong).child("/"))
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
                             .truncate()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors.text)
                             .child(title),
                     )
-                    .when(self.active_tab().is_some_and(Tab::dirty), |this| {
-                        this.child(div().size(px(6.)).rounded_full().bg(colors.accent))
+                    .when(dirty, |this| {
+                        this.child(div().size(px(5.)).rounded_full().bg(colors.accent))
                     }),
-            )
-            .child(
-                Button::new("top-quick-open")
-                    .icon(IconName::Search)
-                    .ghost()
-                    .small()
-                    .tooltip(self.t("app.quick_open"))
-                    .accessibility_label(self.t("app.quick_open"))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_palette(PaletteKind::QuickOpen, window, cx)
-                    })),
-            )
-            .child(
-                Button::new("top-search")
-                    .label(self.t("app.search"))
-                    .icon(IconName::Search)
-                    .ghost()
-                    .small()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_palette(PaletteKind::Search, window, cx)
-                    })),
             )
             .when(markdown_active, |this| {
                 this.child(
-                    Button::new("top-outline")
-                        .icon(if self.outline_visible {
-                            IconName::PanelRightClose
-                        } else {
-                            IconName::PanelRightOpen
-                        })
-                        .ghost()
-                        .small()
-                        .tooltip(self.t("app.toggle_outline"))
-                        .accessibility_label(self.t("app.toggle_outline"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.outline_visible = !this.outline_visible;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("top-export")
-                        .label(self.t("app.export_html"))
-                        .icon(IconName::Globe)
-                        .ghost()
-                        .small()
-                        .on_click(cx.listener(|this, _, _, cx| this.export_html(cx))),
-                )
-                .child(
-                    Button::new("top-export-pdf")
-                        .label(self.t("app.export_pdf"))
-                        .icon(IconName::FileText)
-                        .ghost()
-                        .small()
-                        .on_click(cx.listener(|this, _, _, cx| this.export_pdf(cx))),
+                    div()
+                        .flex()
+                        .items_center()
+                        .p(px(2.))
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(colors.border)
+                        .bg(colors.control_bg)
+                        .child(
+                            div()
+                                .id("view-edit")
+                                .px(px(10.))
+                                .py(px(4.))
+                                .rounded(px(5.))
+                                .text_size(px(11.5))
+                                .font_weight(if edit_active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if edit_active {
+                                    colors.text
+                                } else {
+                                    colors.muted
+                                })
+                                .when(edit_active, |this| this.bg(colors.paper).shadow_xs())
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.set_tab_view(TabView::Wysiwyg, window, cx);
+                                }))
+                                .child(self.t("app.edit_mode")),
+                        )
+                        .child(
+                            div()
+                                .id("view-source")
+                                .px(px(10.))
+                                .py(px(4.))
+                                .rounded(px(5.))
+                                .text_size(px(11.5))
+                                .font_weight(if source_active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if source_active {
+                                    colors.text
+                                } else {
+                                    colors.muted
+                                })
+                                .when(source_active, |this| this.bg(colors.paper).shadow_xs())
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.set_tab_view(TabView::Source, window, cx);
+                                }))
+                                .child(self.t("app.source_short")),
+                        ),
                 )
             })
+            .child(
+                div()
+                    .id("top-search")
+                    .h(px(28.))
+                    .px(px(9.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.paper)
+                    .text_size(px(11.5))
+                    .text_color(colors.text_secondary)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(colors.row_hover))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_palette(PaletteKind::Search, window, cx)
+                    }))
+                    .child(
+                        Icon::new(AssetIconName::Search)
+                            .with_size(px(13.))
+                            .text_color(colors.muted),
+                    )
+                    .child(self.t("app.search")),
+            )
+            .when(markdown_active, |this| {
+                this.child(
+                    div()
+                        .id("top-export")
+                        .h(px(28.))
+                        .px(px(9.))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(colors.accent)
+                        .bg(colors.paper)
+                        .text_size(px(11.5))
+                        .text_color(colors.accent_deep)
+                        .cursor_pointer()
+                        .hover(|style| style.bg(colors.accent_soft))
+                        .on_click(cx.listener(|this, _, _, cx| this.export_html(cx)))
+                        .child(
+                            Icon::new(AssetIconName::ArrowDown)
+                                .with_size(px(13.))
+                                .text_color(colors.accent),
+                        )
+                        .child(self.t("app.export")),
+                )
+                .child(
+                    div()
+                        .id("top-export-pdf")
+                        .h(px(28.))
+                        .px(px(9.))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(colors.border)
+                        .bg(colors.paper)
+                        .text_size(px(11.5))
+                        .text_color(colors.text_secondary)
+                        .cursor_pointer()
+                        .hover(|style| style.bg(colors.row_hover))
+                        .on_click(cx.listener(|this, _, _, cx| this.export_pdf(cx)))
+                        .child(
+                            Icon::new(AssetIconName::FileText)
+                                .with_size(px(13.))
+                                .text_color(colors.muted),
+                        )
+                        .child("PDF"),
+                )
+            })
+            .child(
+                div()
+                    .id("top-more")
+                    .size(px(28.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.paper)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(colors.row_hover))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_palette(PaletteKind::Commands, window, cx)
+                    }))
+                    .child(
+                        Icon::new(AssetIconName::Ellipsis)
+                            .with_size(px(14.))
+                            .text_color(colors.muted),
+                    ),
+            )
             .into_any_element()
     }
 
     fn render_statusbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = self.colors(cx);
-        let mut stats = Vec::new();
-        let mut mode = None;
+        let dot = || div().size(px(2.)).rounded_full().bg(colors.border_strong);
+        let mut left: Vec<AnyElement> = Vec::new();
+        let mut format: Option<String> = None;
         if let Some(tab) = self.active_tab() {
             match &tab.content {
                 TabContent::Markdown(document) => {
-                    stats.push(format!("{} {}", document.word_count(), self.t("app.words")));
-                    stats.push(format!(
-                        "{} {}",
-                        document.character_count(),
-                        self.t("app.characters")
-                    ));
-                    stats.push(format!(
-                        "{} {}",
-                        document.reading_minutes(),
-                        self.t("app.reading_time")
-                    ));
-                    stats.push(if document.dirty() {
-                        self.t("app.unsaved")
-                    } else {
-                        self.t("app.saved")
-                    });
-                    mode = Some(match tab.view {
-                        TabView::Wysiwyg => self.t("app.wysiwyg_mode"),
-                        TabView::Source => self.t("app.source_mode"),
-                    });
+                    let dirty = document.dirty();
+                    left.push(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_color(colors.muted)
+                            .child(div().size(px(5.)).rounded_full().bg(if dirty {
+                                colors.accent
+                            } else {
+                                colors.good
+                            }))
+                            .child(if dirty {
+                                self.t("app.unsaved")
+                            } else {
+                                self.t("app.saved")
+                            })
+                            .into_any_element(),
+                    );
+                    left.push(
+                        div()
+                            .child(format!("{} {}", document.word_count(), self.t("app.words")))
+                            .into_any_element(),
+                    );
+                    left.push(dot().into_any_element());
+                    left.push(
+                        div()
+                            .child(format!(
+                                "{} {}",
+                                document.source.lines().count(),
+                                self.t("app.lines_short")
+                            ))
+                            .into_any_element(),
+                    );
+                    left.push(dot().into_any_element());
+                    left.push(
+                        div()
+                            .child(format!(
+                                "{} {}",
+                                paragraph_count(document),
+                                self.t("app.paragraphs_short")
+                            ))
+                            .into_any_element(),
+                    );
+                    format = Some(self.t("app.markdown").to_uppercase());
                 }
                 TabContent::Image(document) => {
-                    let format = document
+                    let extension = document
                         .path
                         .extension()
                         .and_then(|extension| extension.to_str())
@@ -2869,50 +3743,91 @@ impl ScrollApp {
                         .dimensions
                         .map(|(width, height)| format!(" · {width} × {height}"))
                         .unwrap_or_default();
-                    stats.push(format!("{format}{dimensions}"));
+                    format = Some(format!("{extension}{dimensions}"));
                 }
             }
         }
+        if !self.status.is_empty() {
+            if !left.is_empty() {
+                left.push(dot().into_any_element());
+            }
+            left.push(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(colors.text_secondary)
+                    .child(self.status.clone())
+                    .into_any_element(),
+            );
+        } else if left.is_empty() {
+            left.push(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .child(self.t("app.footer_hint"))
+                    .into_any_element(),
+            );
+        }
+        let language = match self.locale {
+            Locale::ZhCn => self.t("app.settings_language_zh"),
+            Locale::EnUs => self.t("app.settings_language_en"),
+        };
+        let watching = self.file_watcher.is_some();
         div()
             .h(px(28.))
-            .px_4()
+            .flex_shrink_0()
+            .px(px(16.))
             .flex()
             .items_center()
-            .gap_3()
+            .gap(px(14.))
             .bg(colors.sidebar)
             .border_t_1()
             .border_color(colors.border)
-            .text_xs()
-            .text_color(colors.muted)
-            .child(div().flex_1().truncate().child(if self.status.is_empty() {
-                self.t("app.footer_hint")
-            } else {
-                self.status.clone()
-            }))
-            .children(stats)
-            .when_some(mode, |this, mode| {
+            .text_size(px(10.5))
+            .text_color(colors.faint)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .children(left),
+            )
+            .when_some(format, |this, format| {
                 this.child(
-                    Button::new("status-mode")
-                        .label(mode)
-                        .text()
-                        .compact()
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.toggle_source_mode(window, cx)),
-                        ),
+                    div()
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(colors.border)
+                        .bg(colors.paper)
+                        .text_size(px(9.5))
+                        .text_color(colors.muted)
+                        .child(format),
                 )
             })
             .child(
-                Button::new("status-language")
-                    .label(if self.locale == Locale::ZhCn {
-                        "中"
-                    } else {
-                        "EN"
-                    })
-                    .text()
-                    .compact()
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_language(cx))),
+                div()
+                    .id("status-language")
+                    .cursor_pointer()
+                    .text_color(colors.muted)
+                    .hover(|style| style.text_color(colors.text))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_language(cx)))
+                    .child(language),
             )
-            .child("UTF-8")
+            .when(watching, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .text_color(colors.good)
+                        .child(div().size(px(5.)).rounded_full().bg(colors.good))
+                        .child(self.t("app.file_watching")),
+                )
+            })
             .into_any_element()
     }
 
@@ -2958,7 +3873,7 @@ impl ScrollApp {
                             .map(|workspace| workspace.relative(path))
                             .unwrap_or_default(),
                         if is_image(path) {
-                            AssetIconName::FileImage
+                            AssetIconName::GalleryVerticalEnd
                         } else {
                             AssetIconName::FileText
                         },
@@ -3816,7 +4731,7 @@ impl Render for ScrollApp {
             .value;
         let sidebar = if sidebar_progress > 0.001 {
             div()
-                .w(px(248.0 * sidebar_progress))
+                .w(px(234.0 * sidebar_progress))
                 .h_full()
                 .flex_shrink_0()
                 .overflow_hidden()
@@ -3843,7 +4758,7 @@ impl Render for ScrollApp {
         };
         let outline = if outline_progress > 0.001 {
             div()
-                .w(px(248.0 * outline_progress))
+                .w(px(256.0 * outline_progress))
                 .h_full()
                 .flex_shrink_0()
                 .overflow_hidden()
@@ -3879,6 +4794,7 @@ impl Render for ScrollApp {
                     .flex_1()
                     .min_h_0()
                     .flex()
+                    .child(self.render_rail(cx))
                     .child(sidebar)
                     .child(
                         div()
@@ -3900,6 +4816,14 @@ impl Render for ScrollApp {
             .child(self.render_conflict(window, cx))
             .child(self.render_close_confirm(window, cx))
     }
+}
+
+fn paragraph_count(document: &MarkdownDocument) -> usize {
+    document
+        .blocks
+        .iter()
+        .filter(|block| block.kind == BlockKind::Paragraph && !block.source.trim().is_empty())
+        .count()
 }
 
 fn block_selection(model: &BlockEditorModel, index: usize, select: bool) -> Option<BlockSelection> {
@@ -4264,6 +5188,32 @@ mod tests {
             gpui_kit::component::IconName::Minus,
             gpui_kit::component::IconName::TriangleAlert,
             gpui_kit::component::IconName::CircleAlert,
+        ] {
+            let path = icon.path();
+            assert!(
+                assets.load(&path).unwrap().is_some(),
+                "missing bundled icon {}",
+                path
+            );
+        }
+        for icon in [
+            gpui_kit::assets::IconName::BookOpen,
+            gpui_kit::assets::IconName::Search,
+            gpui_kit::assets::IconName::PanelRight,
+            gpui_kit::assets::IconName::ArrowDown,
+            gpui_kit::assets::IconName::RefreshCw,
+            gpui_kit::assets::IconName::Settings,
+            gpui_kit::assets::IconName::PanelLeftClose,
+            gpui_kit::assets::IconName::Folder,
+            gpui_kit::assets::IconName::FolderOpen,
+            gpui_kit::assets::IconName::ChevronDown,
+            gpui_kit::assets::IconName::ChevronRight,
+            gpui_kit::assets::IconName::Plus,
+            gpui_kit::assets::IconName::GalleryVerticalEnd,
+            gpui_kit::assets::IconName::FileText,
+            gpui_kit::assets::IconName::Close,
+            gpui_kit::assets::IconName::Ellipsis,
+            gpui_kit::assets::IconName::SquareTerminal,
         ] {
             let path = icon.path();
             assert!(
