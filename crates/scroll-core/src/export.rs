@@ -379,11 +379,27 @@ pub fn export_pdf_with_browser(
         return Err(PdfExportError::BrowserFailed(status.to_string()));
     }
 
-    let bytes = std::fs::read(&destination)?;
-    if !bytes.starts_with(b"%PDF-") {
-        return Err(PdfExportError::InvalidOutput);
+    // Some Chromium builds (notably Edge on Windows) launch a child process to
+    // generate the PDF and exit before the output file is written, so keep
+    // waiting until the destination appears or the deadline expires.
+    loop {
+        if let Ok(bytes) = std::fs::read(&destination)
+            && bytes.starts_with(b"%PDF-")
+        {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            let has_output = std::fs::metadata(&destination)
+                .map(|metadata| metadata.len() > 0)
+                .unwrap_or(false);
+            return Err(if has_output {
+                PdfExportError::InvalidOutput
+            } else {
+                PdfExportError::Timeout
+            });
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
-    Ok(())
 }
 
 fn file_url(path: &Path) -> String {
