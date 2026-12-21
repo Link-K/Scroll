@@ -100,8 +100,10 @@ iscc /DMyVersion=0.6.1 `
   installer\Scroll.iss
 ```
 
-CI installs Inno Setup automatically and attaches both the portable ZIP and the
-installer to the GitHub Release from a `v*` tag.
+The release workflow installs Inno Setup automatically and attaches both the
+portable ZIP and the installer to the GitHub Release from a `v*` tag. Push CI
+only runs formatting, Clippy, and tests; packaging happens once per release to
+keep Windows runner usage low.
 
 ## Project Layout
 

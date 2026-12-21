@@ -3,14 +3,22 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
   pull_request:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   windows:
     runs-on: windows-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -23,6 +31,10 @@ jobs:
 
       - name: Cache Rust
         uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            vendor/gpui-kit-markdown-editor -> target
 
       - name: Format
         run: cargo fmt --all -- --check
@@ -41,28 +53,3 @@ jobs:
 
       - name: Vendor test
         run: cargo test --manifest-path vendor/gpui-kit-markdown-editor/Cargo.toml --locked
-
-      - name: Release build
-        run: cargo build --release --locked
-
-      - name: Install Inno Setup
-        run: choco install innosetup --yes --no-progress
-
-      - name: Package ZIP
-        shell: pwsh
-        run: |
-          $version = [regex]::Match(
-            (Get-Content Cargo.toml -Raw),
-            '(?m)^version\s*=\s*"([^"]+)"'
-          ).Groups[1].Value
-          pwsh -File scripts/package.ps1 -Version $version
-          "SCROLL_VERSION=$version" >> $env:GITHUB_ENV
-
-      - name: Build installer
-        shell: pwsh
-        run: |
-          $iscc = Get-ChildItem 'C:\Program Files (x86)' -Filter ISCC.exe -Recurse -ErrorAction Stop |
-            Select-Object -First 1 -ExpandProperty FullName
-          $source = (Resolve-Path "dist\Scroll-$env:SCROLL_VERSION-windows-x64").Path
-          & $iscc "/DMyVersion=$env:SCROLL_VERSION" "/DSourceDir=$source" "installer\Scroll.iss"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
