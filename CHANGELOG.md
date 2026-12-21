@@ -3,6 +3,18 @@
 All notable changes to Scroll are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## 0.6.1 - 2026-12-21
+
+### Fixed
+
+- PDF export now waits for the browser process to finish writing the output
+  file, fixing exports and the PDF integration test on Chromium builds that
+  hand rendering to a child process, such as current Edge on Windows.
+- CI and release workflows no longer upload build artifacts, which previously
+  failed and blocked releases whenever the account's artifact storage quota
+  was exhausted. Release builds still attach the portable ZIP and installer to
+  the GitHub Release.
+
 ## 0.6.0 - 2026-12-20
 
 ### Changed
